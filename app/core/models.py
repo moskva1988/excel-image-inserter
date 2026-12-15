@@ -1,6 +1,8 @@
 # ── Constants ──────────────────────────────────────────────────────────────────
-APP_VERSION = "1.3.0"
-BUILD_NUMBER = "20260417"
+APP_NAME = "Image Manager"
+APP_VERSION = "2.0.0"
+BUILD_NUMBER = "20261215"
+SETTINGS_ORG = "ImageManager"
 CM_TO_PX_96 = 96 / 2.54
 CROP_PRESETS = {
     "None": None,
@@ -12,6 +14,6 @@ CROP_PRESETS = {
     "2:3": (2, 3),
     "9:16": (9, 16),
 }
-THUMB_SIZE = 100
+THUMB_SIZE = 104
 GROUP_ICON = "▼"
 GROUP_ICON_COLLAPSED = "▶"

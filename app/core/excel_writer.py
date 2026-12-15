@@ -13,6 +13,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.units import pixels_to_EMU
 from openpyxl.styles import Font as XLFont, Alignment as XLAlignment, Border, Side, PatternFill
 
+from app.core import imaging
 from app.core.models import CM_TO_PX_96
 
 
@@ -116,12 +117,14 @@ class InsertWorker(QThread):
             for i, img_path in enumerate(images):
                 self.status.emit(f"Processing {processed+1}/{total_images}: {Path(img_path).name}")
 
-                img = PILImage.open(img_path).convert("RGB")
-
-                if p["crop_ratio"]:
-                    img = self._crop_center(img, p["crop_ratio"])
-                if p["resize_px_w"] or p["resize_px_h"]:
-                    img = self._resize_px(img, p["resize_px_w"], p["resize_px_h"])
+                # Same loader as the Photos section: upright pixels.
+                img, _info = imaging.open_image(img_path)
+                if img.mode == "RGBA":      # the sheet gets a JPEG — flatten on white
+                    flat = PILImage.new("RGB", img.size, (255, 255, 255))
+                    flat.paste(img, mask=img.getchannel("A"))
+                    img = flat
+                img = imaging.crop_center(img, p["crop_ratio"])
+                img = imaging.fit_within(img, p["resize_px_w"], p["resize_px_h"])
 
                 buf = BytesIO()
                 img.save(buf, format="JPEG", quality=90)
@@ -327,30 +330,3 @@ class InsertWorker(QThread):
         save_path = p["save_path"] or p["excel_path"]
         self.status.emit(f"Saving {save_path}...")
         wb.save(save_path)
-
-    @staticmethod
-    def _crop_center(img, ratio):
-        w, h = img.size
-        target_aspect = ratio[0] / ratio[1]
-        current_aspect = w / h
-        if current_aspect > target_aspect:
-            new_w = int(h * target_aspect)
-            left = (w - new_w) // 2
-            return img.crop((left, 0, left + new_w, h))
-        else:
-            new_h = int(w / target_aspect)
-            top = (h - new_h) // 2
-            return img.crop((0, top, w, top + new_h))
-
-    @staticmethod
-    def _resize_px(img, max_w, max_h):
-        w, h = img.size
-        if max_w and max_h:
-            ratio = min(max_w / w, max_h / h)
-        elif max_w:
-            ratio = max_w / w
-        else:
-            ratio = max_h / h
-        if ratio < 1:
-            img = img.resize((int(w * ratio), int(h * ratio)), PILImage.LANCZOS)
-        return img

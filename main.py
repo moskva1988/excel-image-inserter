@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Excel Image Inserter — PyQt5 utility for batch-inserting images into Excel."""
+"""Image Manager — resize, crop, stamp and re-date photos, then lay them out in Excel."""
 
 import os
 import sys
@@ -7,7 +7,7 @@ import tempfile
 import traceback as _tb
 
 # Debug logging: redirect stdout/stderr to file in OS temp dir + capture unhandled exceptions
-_LOG_PATH = os.path.join(tempfile.gettempdir(), "excel-image-inserter.log")
+_LOG_PATH = os.path.join(tempfile.gettempdir(), "image-manager.log")
 try:
     _log_fh = open(_LOG_PATH, "a", encoding="utf-8", buffering=1)
     _log_fh.write(f"\n{'='*60}\nApp start: {__import__('datetime').datetime.now().isoformat()}\nLog: {_LOG_PATH}\n{'='*60}\n")
@@ -34,12 +34,13 @@ QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
 from qfluentwidgets import setTheme, Theme  # noqa: E402
 
+from app.core.models import SETTINGS_ORG  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
 
 
 def _load_initial_theme():
     """Read persisted theme preference (System/Light/Dark) and apply it."""
-    settings = QSettings("ExcelImageInserter", "ExcelImageInserter")
+    settings = QSettings(SETTINGS_ORG, SETTINGS_ORG)
     pref = settings.value("ui/theme", "System")
     mapping = {"Light": Theme.LIGHT, "Dark": Theme.DARK, "System": Theme.AUTO}
     setTheme(mapping.get(pref, Theme.AUTO))
@@ -50,8 +51,10 @@ def main():
     _load_initial_theme()
     win = MainWindow()
     screen = app.primaryScreen().availableGeometry()
-    win.resize(win.minimumSizeHint().width(), int(screen.height() * 0.9))
-    win.move(screen.x(), screen.y())
+    w = min(1280, screen.width() - 40)
+    h = min(860, screen.height() - 60)
+    win.resize(w, h)
+    win.move(screen.x() + (screen.width() - w) // 2, screen.y() + (screen.height() - h) // 2)
     win.show()
     sys.exit(app.exec_())
 

@@ -1,0 +1,827 @@
+"""Photos tab — the shared photo list, its tools and a live preview.
+
+Everything here works on the files themselves: resize, crop, stamp, dates,
+format. The other tabs take the list as this tab leaves it.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtGui import QColor, QPixmap
+from PyQt5.QtWidgets import (
+    QButtonGroup, QColorDialog, QFileDialog, QGridLayout, QHBoxLayout,
+    QMessageBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+)
+
+from qfluentwidgets import (
+    BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, InfoBar,
+    InfoBarPosition, LineEdit, PrimaryPushButton, ProgressBar, PushButton,
+    RadioButton, Slider, SpinBox, StrongBodyLabel, ToggleButton, isDarkTheme,
+)
+
+from app.core.batch_processor import BatchWorker, plan_outputs
+from app.core.imaging import (
+    DATE_FORMATS, FONTS, POSITIONS, final_size, with_defaults,
+)
+from app.core.models import CROP_PRESETS
+from app.core.thumbs import PreviewRenderer
+from app.ui.widgets import (
+    PreviewView, ThumbGrid, make_card, settings_column, themed_datetime_edit,
+    to_py_datetime,
+)
+
+COLOR_PRESETS = {
+    "White":      (255, 255, 255),
+    "Black":      (0,   0,   0),
+    "Orange":     (255, 140, 0),
+    "Yellow":     (255, 220, 0),
+    "Red":        (220, 30,  30),
+    "Cyan":       (0,   200, 220),
+    "Lime green": (120, 220, 80),
+}
+RESIZE_MODES = [
+    ("Don't resize", "none"),
+    ("By long side (px)", "long_side"),
+    ("By percentage", "percent"),
+    ("By exact dimensions (W×H)", "exact"),
+]
+DATE_SOURCES = [
+    ("Fixed date", "fixed"),
+    ("Date taken (each photo's own)", "taken"),
+    ("Same as file dates", "file"),
+]
+OUT_FORMATS = [("Same as original", "same"), ("JPEG", "jpeg"), ("PNG", "png"), ("WebP", "webp")]
+IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff);;All Files (*)"
+
+
+class PhotosTab(QWidget):
+    def __init__(self, library, thumbs, settings, parent=None):
+        super().__init__(parent)
+        self.library = library
+        self.thumbs = thumbs
+        self.settings = settings
+        self._worker: BatchWorker | None = None
+        self._wm_color = COLOR_PRESETS["White"]
+        self._preview_token = 0
+        self._preview_path: str | None = None
+
+        self._renderer = PreviewRenderer(self)
+        self._renderer.rendered.connect(self._on_preview_rendered)
+        self._renderer.failed.connect(self._on_preview_failed)
+        self._renderer.start()
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self._render_preview)
+
+        self._build_ui()
+        self.library.changed.connect(self._on_library_changed)
+        self._on_library_changed()
+
+    # ── UI ────────────────────────────────────────────────────────────────
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setSpacing(6)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        body = QHBoxLayout()
+        body.setSpacing(8)
+        left = QSplitter(Qt.Vertical)
+        left.setChildrenCollapsible(False)
+        left.setHandleWidth(8)
+        left.setStyleSheet("QSplitter::handle { background: transparent; }")
+        self._build_images_card(left)
+        self._build_preview_card(left)
+        left.setStretchFactor(0, 2)
+        left.setStretchFactor(1, 3)
+        left.setSizes([330, 450])
+        body.addWidget(left, 1)
+
+        scroll, col = settings_column()
+        self._build_resize_card(col)
+        self._build_watermark_card(col)
+        self._build_metadata_card(col)
+        self._build_output_card(col)
+        col.addStretch(1)
+        body.addWidget(scroll)
+        root.addLayout(body, 1)
+
+        self._build_action_row(root)
+
+        self._sync_resize_visibility()
+        self._sync_crop_custom_visibility()
+        self._sync_watermark_mode_visibility()
+        self._sync_date_mode()
+        self._sync_wm_date_source()
+        self._on_overwrite_toggled(False)
+        self._sync_format()
+
+    def _build_images_card(self, parent):
+        card, lay = make_card("Images")
+
+        row = QHBoxLayout()
+        self.btn_add = PushButton(FluentIcon.PHOTO, "Add images...")
+        self.btn_add.clicked.connect(self._add_images)
+        self.btn_add_folder = PushButton(FluentIcon.FOLDER_ADD, "Add folder...")
+        self.btn_add_folder.clicked.connect(self._add_folder)
+        self.btn_remove = PushButton(FluentIcon.DELETE, "Remove")
+        self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_clear = PushButton(FluentIcon.BROOM, "Clear all")
+        self.btn_clear.clicked.connect(self._clear)
+        for b in (self.btn_add, self.btn_add_folder, self.btn_remove, self.btn_clear):
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.grid = ThumbGrid(self.thumbs)
+        self.grid.setMinimumHeight(170)
+        self.grid.files_dropped.connect(self._add_paths)
+        self.grid.itemSelectionChanged.connect(self._on_selection_changed)
+        self.grid.currentItemChanged.connect(lambda *_: self._schedule_preview())
+        lay.addWidget(self.grid, 1)
+
+        stats = QHBoxLayout()
+        self.lbl_count = BodyLabel("0 images")
+        self.lbl_hint = CaptionLabel("Drop photos or folders here")
+        stats.addWidget(self.lbl_count)
+        stats.addStretch()
+        stats.addWidget(self.lbl_hint)
+        lay.addLayout(stats)
+        parent.addWidget(card)
+
+    def _build_preview_card(self, parent):
+        card, lay = make_card()
+        head = QHBoxLayout()
+        head.addWidget(StrongBodyLabel("Preview"))
+        self.lbl_preview_info = CaptionLabel("")
+        head.addWidget(self.lbl_preview_info, 1)
+        self.btn_original = ToggleButton("Original")
+        self.btn_original.setToolTip("Show the photo before changes")
+        self.btn_original.toggled.connect(lambda *_: self._schedule_preview())
+        head.addWidget(self.btn_original)
+        lay.addLayout(head)
+        self.preview = PreviewView()
+        lay.addWidget(self.preview, 1)
+        parent.addWidget(card)
+
+    # ── Resize + crop ─────────────────────────────────────────────────────
+    def _build_resize_card(self, parent):
+        card, lay = make_card("Resize")
+
+        self.combo_resize = ComboBox()
+        for label, key in RESIZE_MODES:
+            self.combo_resize.addItem(label, userData=key)
+        self.combo_resize.currentIndexChanged.connect(self._sync_resize_visibility)
+        lay.addWidget(self.combo_resize)
+
+        self.resize_stack = QStackedWidget()
+        self.resize_stack.addWidget(QWidget())                      # none
+
+        page = QWidget(); row = QHBoxLayout(page); row.setContentsMargins(0, 0, 0, 0)
+        self.spin_long_side = SpinBox()
+        self.spin_long_side.setRange(100, 10000)
+        self.spin_long_side.setValue(1920)
+        row.addWidget(BodyLabel("Long side:")); row.addWidget(self.spin_long_side)
+        row.addWidget(BodyLabel("px")); row.addStretch()
+        self.resize_stack.addWidget(page)
+
+        page = QWidget(); row = QHBoxLayout(page); row.setContentsMargins(0, 0, 0, 0)
+        self.spin_resize_pct = SpinBox()
+        self.spin_resize_pct.setRange(1, 500)
+        self.spin_resize_pct.setValue(50)
+        row.addWidget(BodyLabel("Scale:")); row.addWidget(self.spin_resize_pct)
+        row.addWidget(BodyLabel("%")); row.addStretch()
+        self.resize_stack.addWidget(page)
+
+        page = QWidget(); grid = QGridLayout(page); grid.setContentsMargins(0, 0, 0, 0)
+        self.spin_resize_w = SpinBox()
+        self.spin_resize_w.setRange(1, 20000)
+        self.spin_resize_w.setValue(1920)
+        self.spin_resize_h = SpinBox()
+        self.spin_resize_h.setRange(1, 20000)
+        self.spin_resize_h.setValue(1080)
+        self.cb_keep_aspect = CheckBox("Keep aspect ratio")
+        self.cb_keep_aspect.setChecked(True)
+        grid.addWidget(BodyLabel("W:"), 0, 0); grid.addWidget(self.spin_resize_w, 0, 1)
+        grid.addWidget(BodyLabel("H:"), 0, 2); grid.addWidget(self.spin_resize_h, 0, 3)
+        grid.addWidget(self.cb_keep_aspect, 1, 0, 1, 4)
+        grid.setColumnStretch(4, 1)
+        self.resize_stack.addWidget(page)
+        lay.addWidget(self.resize_stack)
+
+        crop_row = QHBoxLayout()
+        crop_row.addWidget(BodyLabel("Crop:"))
+        self.combo_crop = ComboBox()
+        self.combo_crop.addItems(list(CROP_PRESETS.keys()) + ["Custom W:H"])
+        self.combo_crop.currentTextChanged.connect(self._sync_crop_custom_visibility)
+        crop_row.addWidget(self.combo_crop)
+        self.crop_custom_row = QWidget()
+        cc = QHBoxLayout(self.crop_custom_row)
+        cc.setContentsMargins(0, 0, 0, 0)
+        self.spin_crop_w = SpinBox(); self.spin_crop_w.setRange(1, 100); self.spin_crop_w.setValue(5)
+        self.spin_crop_h = SpinBox(); self.spin_crop_h.setRange(1, 100); self.spin_crop_h.setValue(7)
+        cc.addWidget(self.spin_crop_w); cc.addWidget(BodyLabel(":")); cc.addWidget(self.spin_crop_h)
+        crop_row.addWidget(self.crop_custom_row)
+        crop_row.addStretch()
+        lay.addLayout(crop_row)
+
+        for w in (self.spin_long_side, self.spin_resize_pct, self.spin_resize_w,
+                  self.spin_resize_h, self.spin_crop_w, self.spin_crop_h):
+            w.valueChanged.connect(self._schedule_preview)
+        self.cb_keep_aspect.toggled.connect(self._schedule_preview)
+        parent.addWidget(card)
+
+    def _resize_mode(self) -> str:
+        return self.combo_resize.currentData() or "none"
+
+    def _sync_resize_visibility(self, *_):
+        index = max(0, self.combo_resize.currentIndex())
+        self.resize_stack.setCurrentIndex(index)
+        # a hidden page must not keep the card tall
+        self.resize_stack.setFixedHeight(self.resize_stack.currentWidget().sizeHint().height()
+                                         if index else 0)
+        self._schedule_preview()
+
+    def _sync_crop_custom_visibility(self, *_):
+        self.crop_custom_row.setVisible(self.combo_crop.currentText() == "Custom W:H")
+        self._schedule_preview()
+
+    def _crop_ratio(self):
+        text = self.combo_crop.currentText()
+        if text == "Custom W:H":
+            return (self.spin_crop_w.value(), self.spin_crop_h.value())
+        return CROP_PRESETS.get(text)
+
+    # ── Watermark ─────────────────────────────────────────────────────────
+    def _build_watermark_card(self, parent):
+        card, lay = make_card("Watermark")
+        group = QButtonGroup(self)
+        self.rb_wm_none = RadioButton("None")
+        self.rb_wm_date = RadioButton("Date")
+        self.rb_wm_image = RadioButton("Image")
+        self.rb_wm_none.setChecked(True)
+        row = QHBoxLayout()
+        for rb in (self.rb_wm_none, self.rb_wm_date, self.rb_wm_image):
+            group.addButton(rb)
+            rb.toggled.connect(self._sync_watermark_mode_visibility)
+            row.addWidget(rb)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.wm_stack = QStackedWidget()
+        self.wm_stack.addWidget(QWidget())
+        self.wm_stack.addWidget(self._build_date_wm_page())
+        self.wm_stack.addWidget(self._build_image_wm_page())
+        lay.addWidget(self.wm_stack)
+        parent.addWidget(card)
+
+    def _sync_watermark_mode_visibility(self, *_):
+        index = 1 if self.rb_wm_date.isChecked() else 2 if self.rb_wm_image.isChecked() else 0
+        self.wm_stack.setCurrentIndex(index)
+        self.wm_stack.setFixedHeight(self.wm_stack.currentWidget().sizeHint().height()
+                                     if index else 0)
+        self._schedule_preview()
+
+    def _slider_cell(self, lo, hi, value):
+        cell = QWidget()
+        row = QHBoxLayout(cell)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        slider = Slider(Qt.Horizontal)
+        slider.setRange(lo, hi)
+        slider.setValue(value)
+        slider.setMinimumWidth(90)
+        label = CaptionLabel(f"{value}%")
+        label.setMinimumWidth(34)
+        slider.valueChanged.connect(lambda v: label.setText(f"{v}%"))
+        slider.valueChanged.connect(self._schedule_preview)
+        row.addWidget(slider, 1)
+        row.addWidget(label)
+        return cell, slider
+
+    def _build_date_wm_page(self) -> QWidget:
+        page = QWidget()
+        grid = QGridLayout(page)
+        grid.setContentsMargins(0, 6, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+
+        grid.addWidget(BodyLabel("Format:"), 0, 0)
+        self.combo_date_format = ComboBox()
+        self.combo_date_format.addItems([f[0] for f in DATE_FORMATS])
+        self.combo_date_format.currentIndexChanged.connect(self._schedule_preview)
+        grid.addWidget(self.combo_date_format, 0, 1, 1, 3)
+
+        grid.addWidget(BodyLabel("Date:"), 1, 0)
+        self.combo_date_source = ComboBox()
+        for label, key in DATE_SOURCES:
+            self.combo_date_source.addItem(label, userData=key)
+        self.combo_date_source.currentIndexChanged.connect(self._sync_wm_date_source)
+        grid.addWidget(self.combo_date_source, 1, 1, 1, 3)
+
+        self.dt_watermark = themed_datetime_edit()
+        self.dt_watermark.dateTimeChanged.connect(self._schedule_preview)
+        grid.addWidget(self.dt_watermark, 2, 1, 1, 3)
+
+        grid.addWidget(BodyLabel("Color:"), 3, 0)
+        color_cell = QWidget()
+        cl = QHBoxLayout(color_cell)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(6)
+        self.combo_color = ComboBox()
+        self.combo_color.addItems(list(COLOR_PRESETS.keys()) + ["Custom..."])
+        self.combo_color.currentTextChanged.connect(self._on_color_changed)
+        self.lbl_color_swatch = BodyLabel("")
+        self.lbl_color_swatch.setFixedSize(24, 18)
+        cl.addWidget(self.combo_color, 1)
+        cl.addWidget(self.lbl_color_swatch)
+        grid.addWidget(color_cell, 3, 1)
+        grid.addWidget(BodyLabel("Font:"), 3, 2)
+        self.combo_font = ComboBox()
+        self.combo_font.addItems(list(FONTS.keys()))
+        self.combo_font.currentIndexChanged.connect(self._schedule_preview)
+        grid.addWidget(self.combo_font, 3, 3)
+
+        grid.addWidget(BodyLabel("Position:"), 4, 0)
+        self.combo_position = ComboBox()
+        self.combo_position.addItems(POSITIONS)
+        self.combo_position.currentIndexChanged.connect(self._schedule_preview)
+        grid.addWidget(self.combo_position, 4, 1)
+        grid.addWidget(BodyLabel("Margin:"), 4, 2)
+        self.spin_margin = SpinBox()
+        self.spin_margin.setRange(0, 500)
+        self.spin_margin.setValue(20)
+        self.spin_margin.setSuffix(" px")
+        self.spin_margin.valueChanged.connect(self._schedule_preview)
+        grid.addWidget(self.spin_margin, 4, 3)
+
+        grid.addWidget(BodyLabel("Size:"), 5, 0)
+        cell, self.slider_font_size = self._slider_cell(1, 20, 5)
+        grid.addWidget(cell, 5, 1)
+        grid.addWidget(BodyLabel("Opacity:"), 5, 2)
+        cell, self.slider_opacity = self._slider_cell(0, 100, 100)
+        grid.addWidget(cell, 5, 3)
+
+        self.cb_shadow = CheckBox("Add shadow/outline")
+        self.cb_shadow.toggled.connect(self._schedule_preview)
+        grid.addWidget(self.cb_shadow, 6, 0, 1, 4)
+
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        self._update_color_swatch()
+        return page
+
+    def _build_image_wm_page(self) -> QWidget:
+        page = QWidget()
+        grid = QGridLayout(page)
+        grid.setContentsMargins(0, 6, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+
+        grid.addWidget(BodyLabel("File:"), 0, 0)
+        path_cell = QWidget()
+        pl = QHBoxLayout(path_cell)
+        pl.setContentsMargins(0, 0, 0, 0)
+        self.le_wm_image = LineEdit()
+        self.le_wm_image.setPlaceholderText("PNG with transparency works best")
+        self.le_wm_image.textChanged.connect(self._schedule_preview)
+        btn = PushButton(FluentIcon.PHOTO, "Browse...")
+        btn.clicked.connect(self._browse_wm_image)
+        pl.addWidget(self.le_wm_image, 1)
+        pl.addWidget(btn)
+        grid.addWidget(path_cell, 0, 1, 1, 3)
+
+        grid.addWidget(BodyLabel("Position:"), 1, 0)
+        self.combo_wm_image_position = ComboBox()
+        self.combo_wm_image_position.addItems(POSITIONS)
+        self.combo_wm_image_position.currentIndexChanged.connect(self._schedule_preview)
+        grid.addWidget(self.combo_wm_image_position, 1, 1)
+        grid.addWidget(BodyLabel("Margin:"), 1, 2)
+        self.spin_wm_image_margin = SpinBox()
+        self.spin_wm_image_margin.setRange(0, 500)
+        self.spin_wm_image_margin.setValue(20)
+        self.spin_wm_image_margin.setSuffix(" px")
+        self.spin_wm_image_margin.valueChanged.connect(self._schedule_preview)
+        grid.addWidget(self.spin_wm_image_margin, 1, 3)
+
+        grid.addWidget(BodyLabel("Size:"), 2, 0)
+        cell, self.slider_wm_image_size = self._slider_cell(1, 50, 15)
+        grid.addWidget(cell, 2, 1)
+        grid.addWidget(BodyLabel("Opacity:"), 2, 2)
+        cell, self.slider_wm_image_opacity = self._slider_cell(0, 100, 100)
+        grid.addWidget(cell, 2, 3)
+
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        return page
+
+    def _browse_wm_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select watermark image", "",
+            "PNG / images (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if path:
+            self.le_wm_image.setText(path)
+
+    def _sync_wm_date_source(self, *_):
+        self.dt_watermark.setVisible(self.combo_date_source.currentData() == "fixed")
+        if self.rb_wm_date.isChecked():
+            self._sync_watermark_mode_visibility()
+        self._schedule_preview()
+
+    def _on_color_changed(self, text):
+        if text == "Custom...":
+            picked = QColorDialog.getColor(QColor(*self._wm_color), self, "Pick watermark color")
+            if picked.isValid():
+                self._wm_color = (picked.red(), picked.green(), picked.blue())
+        elif text in COLOR_PRESETS:
+            self._wm_color = COLOR_PRESETS[text]
+        self._update_color_swatch()
+        self._schedule_preview()
+
+    def _update_color_swatch(self):
+        r, g, b = self._wm_color
+        self.lbl_color_swatch.setStyleSheet(
+            f"background-color: rgb({r},{g},{b}); border: 1px solid #888; border-radius: 3px;")
+
+    # ── File dates ────────────────────────────────────────────────────────
+    def _build_metadata_card(self, parent):
+        card, lay = make_card("Metadata")
+        group = QButtonGroup(self)
+        self.rb_dates_keep = RadioButton("Keep the original file dates")
+        self.rb_dates_set = RadioButton("Set dates")
+        self.rb_dates_keep.setChecked(True)
+        row = QHBoxLayout()
+        for rb in (self.rb_dates_keep, self.rb_dates_set):
+            group.addButton(rb)
+            rb.toggled.connect(self._sync_date_mode)
+            row.addWidget(rb)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.dates_box = QWidget()
+        grid = QGridLayout(self.dates_box)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        grid.addWidget(BodyLabel("Created date:"), 0, 0)
+        self.dt_created = themed_datetime_edit()
+        grid.addWidget(self.dt_created, 0, 1)
+        grid.addWidget(BodyLabel("Modified date:"), 1, 0)
+        self.dt_modified = themed_datetime_edit()
+        grid.addWidget(self.dt_modified, 1, 1)
+        self.cb_same_date = CheckBox("Same date for both")
+        self.cb_same_date.toggled.connect(self._on_same_date_toggled)
+        grid.addWidget(self.cb_same_date, 2, 0, 1, 2)
+        self.cb_write_exif = CheckBox("Also write to EXIF DateTimeOriginal (for photos)")
+        grid.addWidget(self.cb_write_exif, 3, 0, 1, 2)
+        note = CaptionLabel("Note: Created date can only be modified on Windows. "
+                            "On macOS, only Modified date is changed.")
+        font = note.font()          # italic via the font keeps the theme's text color
+        font.setItalic(True)
+        note.setFont(font)
+        note.setWordWrap(True)
+        grid.addWidget(note, 4, 0, 1, 2)
+        grid.setColumnStretch(1, 1)
+        lay.addWidget(self.dates_box)
+
+        self.dt_created.dateTimeChanged.connect(self._on_created_changed)
+        parent.addWidget(card)
+
+    def _sync_date_mode(self, *_):
+        self.dates_box.setVisible(self.rb_dates_set.isChecked())
+        self._schedule_preview()
+
+    def _on_same_date_toggled(self, checked):
+        self.dt_modified.setEnabled(not checked)
+        if checked:
+            self.dt_modified.setDateTime(self.dt_created.dateTime())
+
+    def _on_created_changed(self, qdt):
+        if self.cb_same_date.isChecked():
+            self.dt_modified.setDateTime(qdt)
+        self._schedule_preview()
+
+    # ── Output ────────────────────────────────────────────────────────────
+    def _build_output_card(self, parent):
+        card, lay = make_card("Output")
+
+        row = QHBoxLayout()
+        row.addWidget(BodyLabel("Folder:"))
+        self.le_output = LineEdit()
+        self.le_output.setReadOnly(True)
+        self.le_output.setPlaceholderText("Where processed images are written")
+        self.le_output.setText(self.settings.value("photos/output_dir", "") or "")
+        self.btn_browse_output = PushButton(FluentIcon.FOLDER, "Browse...")
+        self.btn_browse_output.clicked.connect(self._browse_output)
+        row.addWidget(self.le_output, 1)
+        row.addWidget(self.btn_browse_output)
+        lay.addLayout(row)
+
+        self.cb_overwrite = CheckBox("Overwrite originals (in-place)")
+        self.cb_overwrite.toggled.connect(self._on_overwrite_toggled)
+        lay.addWidget(self.cb_overwrite)
+        self.lbl_overwrite_warn = CaptionLabel(
+            "⚠ This permanently modifies the source files. There is no undo.")
+        lay.addWidget(self.lbl_overwrite_warn)
+
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(BodyLabel("Format:"))
+        self.combo_format = ComboBox()
+        for label, key in OUT_FORMATS:
+            self.combo_format.addItem(label, userData=key)
+        self.combo_format.currentIndexChanged.connect(self._sync_format)
+        fmt_row.addWidget(self.combo_format, 1)
+        self.lbl_quality = BodyLabel("Quality:")
+        self.spin_quality = SpinBox()
+        self.spin_quality.setRange(30, 100)
+        self.spin_quality.setValue(92)
+        fmt_row.addWidget(self.lbl_quality)
+        fmt_row.addWidget(self.spin_quality)
+        lay.addLayout(fmt_row)
+
+        self.cb_use_results = CheckBox("Continue with the processed photos (Excel uses them)")
+        self.cb_use_results.setChecked(True)
+        lay.addWidget(self.cb_use_results)
+        parent.addWidget(card)
+        self.refresh_theme()
+
+    def _browse_output(self):
+        path = QFileDialog.getExistingDirectory(self, "Select output folder", self.le_output.text())
+        if path:
+            self.le_output.setText(path)
+            self.settings.setValue("photos/output_dir", path)
+
+    def _on_overwrite_toggled(self, checked):
+        self.le_output.setEnabled(not checked)
+        self.btn_browse_output.setEnabled(not checked)
+        self.lbl_overwrite_warn.setVisible(checked)
+
+    def _sync_format(self, *_):
+        lossy = self.combo_format.currentData() in ("same", "jpeg", "webp")
+        self.lbl_quality.setVisible(lossy)
+        self.spin_quality.setVisible(lossy)
+
+    # ── Action row ────────────────────────────────────────────────────────
+    def _build_action_row(self, root):
+        self.progress = ProgressBar()
+        self.progress.setValue(0)
+        self.progress.setMaximumHeight(8)
+        root.addWidget(self.progress)
+
+        row = QHBoxLayout()
+        self.lbl_status = BodyLabel("Ready")
+        row.addWidget(self.lbl_status, 1)
+        row.addWidget(BodyLabel("Apply to:"))
+        self.combo_scope = ComboBox()
+        self.combo_scope.addItems(["All images", "Selected images"])
+        self.combo_scope.setMinimumWidth(170)
+        self.combo_scope.currentIndexChanged.connect(self._update_counts)
+        row.addWidget(self.combo_scope)
+        self.btn_cancel = PushButton("Cancel")
+        self.btn_cancel.hide()
+        self.btn_cancel.clicked.connect(self._cancel_processing)
+        row.addWidget(self.btn_cancel)
+        self.btn_process = PrimaryPushButton(FluentIcon.ACCEPT, "Process Images")
+        self.btn_process.setMinimumHeight(36)
+        self.btn_process.clicked.connect(self._start_processing)
+        row.addWidget(self.btn_process)
+        root.addLayout(row)
+
+    # ── The list ──────────────────────────────────────────────────────────
+    def _start_dir(self) -> str:
+        return self.settings.value("photos/last_dir", "") or ""
+
+    def _add_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select Images", self._start_dir(), IMAGE_FILTER)
+        if paths:
+            self.settings.setValue("photos/last_dir", str(Path(paths[0]).parent))
+            self._add_paths(paths)
+
+    def _add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select folder with images", self._start_dir())
+        if folder:
+            self.settings.setValue("photos/last_dir", folder)
+            if self.library.add_folder(folder) == 0:
+                self.lbl_status.setText("No new images found in that folder.")
+
+    def _add_paths(self, paths):
+        added = self.library.add(paths)
+        self.lbl_status.setText(f"Added {added} image{'s' if added != 1 else ''}."
+                                if added else "Nothing new to add.")
+
+    def _remove_selected(self):
+        selected = self.grid.selected_paths()
+        if selected:
+            self.library.remove(selected)
+
+    def _clear(self):
+        total = self.library.count()
+        if total and QMessageBox.question(
+                self, "Clear", f"Remove all {total} images from the list?\n"
+                "The files themselves are not deleted.",
+                QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+            self.library.clear()
+
+    def _on_library_changed(self):
+        paths = self.library.paths()
+        self.grid.set_paths(paths)
+        if paths and self.grid.current_path() is None:
+            self.grid.select_path(paths[0])
+        self._update_counts()
+        self._schedule_preview()
+
+    def _on_selection_changed(self):
+        self._update_counts()
+
+    def _target_paths(self) -> list[str]:
+        if self.combo_scope.currentIndex() == 1:
+            return self.grid.selected_paths()
+        return self.library.paths()
+
+    def _update_counts(self, *_):
+        total = self.library.count()
+        selected = len(self.grid.selected_paths())
+        text = f"{total} image{'s' if total != 1 else ''}"
+        if selected:
+            text += f" · {selected} selected"
+        self.lbl_count.setText(text)
+        self.lbl_hint.setVisible(total == 0)
+        n = len(self._target_paths())
+        self.btn_process.setText(f"Process {n} Image{'s' if n != 1 else ''}" if n else "Process Images")
+
+    # ── Settings → config ─────────────────────────────────────────────────
+    def build_config(self) -> dict:
+        created = to_py_datetime(self.dt_created.dateTime())
+        modified = created if self.cb_same_date.isChecked() \
+            else to_py_datetime(self.dt_modified.dateTime())
+        cfg = {
+            "crop_ratio": self._crop_ratio(),
+            "resize_mode": self._resize_mode(),
+            "resize_long_side": self.spin_long_side.value(),
+            "resize_percent": self.spin_resize_pct.value(),
+            "resize_w": self.spin_resize_w.value(),
+            "resize_h": self.spin_resize_h.value(),
+            "resize_keep_aspect": self.cb_keep_aspect.isChecked(),
+            "date_mode": "set" if self.rb_dates_set.isChecked() else "keep",
+            "created_dt": created,
+            "modified_dt": modified,
+            "write_exif": self.cb_write_exif.isChecked(),
+            "out_format": self.combo_format.currentData() or "same",
+            "jpeg_quality": self.spin_quality.value(),
+            "watermark_mode": "none",
+        }
+        if self.rb_wm_date.isChecked():
+            cfg.update(
+                watermark_mode="date",
+                wm_date_source=self.combo_date_source.currentData() or "fixed",
+                wm_date_dt=to_py_datetime(self.dt_watermark.dateTime()),
+                wm_date_format_index=self.combo_date_format.currentIndex(),
+                wm_color=self._wm_color,
+                wm_font=self.combo_font.currentText(),
+                wm_font_size_pct=self.slider_font_size.value(),
+                wm_position=self.combo_position.currentText(),
+                wm_shadow=self.cb_shadow.isChecked(),
+                wm_opacity=self.slider_opacity.value(),
+                wm_margin=self.spin_margin.value(),
+            )
+        elif self.rb_wm_image.isChecked():
+            cfg.update(
+                watermark_mode="image",
+                wm_image_path=self.le_wm_image.text().strip(),
+                wm_image_size_pct=self.slider_wm_image_size.value(),
+                wm_opacity=self.slider_wm_image_opacity.value(),
+                wm_position=self.combo_wm_image_position.currentText(),
+                wm_margin=self.spin_wm_image_margin.value(),
+            )
+        return with_defaults(cfg)
+
+    # ── Preview ───────────────────────────────────────────────────────────
+    def _schedule_preview(self, *_):
+        if hasattr(self, "preview"):
+            self._preview_timer.start()
+
+    def _render_preview(self):
+        path = self.grid.current_path()
+        if path is None or not os.path.exists(path):
+            self._preview_path = None
+            self._preview_token += 1
+            self.preview.set_pixmap(None)
+            self.lbl_preview_info.setText("")
+            return
+        self._preview_path = path
+        self._preview_token += 1
+        ratio = self.preview.devicePixelRatioF()
+        side = int(max(self.preview.width(), self.preview.height(), 400) * ratio)
+        cfg = None if self.btn_original.isChecked() else self.build_config()
+        self._renderer.request(self._preview_token, path, cfg, max_side=min(side, 2400))
+
+    def _on_preview_rendered(self, token, image, out_w, out_h):
+        if token != self._preview_token or self._preview_path is None:
+            return
+        self.preview.set_pixmap(QPixmap.fromImage(image))
+        name = Path(self._preview_path).name
+        src_w, src_h = self.thumbs.size_of(self._preview_path)
+        if self.btn_original.isChecked() or (src_w, src_h) in ((0, 0), (out_w, out_h)):
+            self.lbl_preview_info.setText(f"{name} · {out_w}×{out_h}")
+        else:
+            self.lbl_preview_info.setText(f"{name} · {src_w}×{src_h} → {out_w}×{out_h}")
+
+    def _on_preview_failed(self, token, message):
+        if token == self._preview_token:
+            self.preview.set_pixmap(None)
+            self.preview.set_message(f"Can't open this file: {message}")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_preview()
+
+    # ── Processing ────────────────────────────────────────────────────────
+    def _start_processing(self):
+        paths = self._target_paths()
+        if not paths:
+            QMessageBox.warning(self, "Cannot start",
+                                "Select some images first." if self.library.count()
+                                else "Add some images first.")
+            return
+        cfg = self.build_config()
+        overwrite = self.cb_overwrite.isChecked()
+        out_dir = None if overwrite else self.le_output.text().strip()
+        if not overwrite:
+            if not out_dir:
+                QMessageBox.warning(self, "Cannot start",
+                                    "Pick an output folder, or enable 'Overwrite originals'.")
+                return
+            clash = [s for s, d in plan_outputs(paths, out_dir, cfg)
+                     if os.path.normcase(os.path.abspath(s)) == os.path.normcase(os.path.abspath(d))]
+            if clash:
+                QMessageBox.warning(
+                    self, "Cannot start",
+                    f"{len(clash)} of the photos are in the output folder and would be "
+                    "overwritten. Pick another folder, or enable 'Overwrite originals' "
+                    "if that's intended.")
+                return
+        if cfg["watermark_mode"] == "image" and not Path(cfg["wm_image_path"]).is_file():
+            QMessageBox.warning(self, "Cannot start", "Pick a watermark image file.")
+            return
+        if overwrite and QMessageBox.question(
+                self, "Overwrite originals?",
+                f"{len(paths)} source file(s) will be permanently modified. Continue?",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+
+        self.btn_process.setEnabled(False)
+        self.btn_cancel.show()
+        self.progress.setValue(0)
+        self.lbl_status.setText("Starting...")
+        self._worker = BatchWorker(paths, out_dir, cfg)
+        self._worker.progress.connect(self._on_progress)
+        self._worker.done.connect(self._on_done)
+        self._worker.start()
+
+    def _cancel_processing(self):
+        if self._worker is not None:
+            self._worker.cancel()
+            self.lbl_status.setText("Cancelling...")
+
+    def _on_progress(self, current, total, name):
+        self.progress.setValue(int((current - 1) / total * 100) if total else 0)
+        self.lbl_status.setText(f"Processing {current}/{total}: {name}")
+
+    def _on_done(self, written, errors):
+        self._worker = None
+        self.btn_process.setEnabled(True)
+        self.btn_cancel.hide()
+        self.progress.setValue(100 if written else 0)
+        self.thumbs.forget([d for _s, d in written])
+        if written and self.cb_use_results.isChecked():
+            self.library.replace(dict(written))
+        else:
+            self._on_library_changed()
+        n = len(written)
+        if not errors:
+            self.lbl_status.setText(f"Done. Processed {n} image{'s' if n != 1 else ''}.")
+            InfoBar.success("Done", f"Processed {n} image{'s' if n != 1 else ''}.",
+                            duration=4000, position=InfoBarPosition.BOTTOM,
+                            parent=self.window())
+        else:
+            self.lbl_status.setText(f"Done with {len(errors)} error(s). Processed {n}.")
+            shown = "\n".join(f"• {name}: {msg}" for name, msg in errors[:10])
+            more = f"\n…and {len(errors) - 10} more" if len(errors) > 10 else ""
+            QMessageBox.warning(self, "Finished with errors",
+                                f"Processed {n} image(s), {len(errors)} failed.\n\n{shown}{more}")
+
+    # ── Theme / shutdown ──────────────────────────────────────────────────
+    def refresh_theme(self):
+        color = "#ff6b6b" if isDarkTheme() else "#e74c3c"
+        self.lbl_overwrite_warn.setStyleSheet(f"color: {color};")
+        self.grid.apply_theme()
+        self.preview.update()
+
+    def shutdown(self):
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker.wait(5000)
+        self._renderer.stop()
