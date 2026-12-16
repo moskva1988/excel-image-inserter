@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from datetime import datetime
 
 import pytest
@@ -263,5 +265,11 @@ def test_file_is_valid_for_strict_readers(photos, tmp_path):
         assert len(tags) == len(set(tags)), tags
         assert tags == sorted(tags, key=order.index), tags
         assert "tblLayout" in tags and "tblCellMar" in tags
-    dxpdf = pytest.importorskip("dxpdf")                         # an independent strict parser
-    assert dxpdf.convert(out.read_bytes())[:5] == b"%PDF-"
+    pytest.importorskip("dxpdf")                                 # an independent strict parser
+    # In a process of its own: on Windows this parser has crashed outright,
+    # and took the whole test run down with it.
+    code = "import sys, dxpdf; sys.exit(dxpdf.convert(open(sys.argv[1], 'rb').read())[:5] != b'%PDF-')"
+    done = subprocess.run([sys.executable, "-c", code, str(out)], capture_output=True, text=True)
+    if done.returncode not in (0, 1):
+        pytest.skip(f"the independent parser itself crashed here (exit code {done.returncode})")
+    assert done.returncode == 0, done.stderr

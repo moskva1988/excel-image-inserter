@@ -22,7 +22,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
       - name: Run the tests
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
 
   build-windows:
     runs-on: windows-latest
