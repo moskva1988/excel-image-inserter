@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap
 from PyQt5.QtWidgets import (
     QButtonGroup, QColorDialog, QFileDialog, QGridLayout, QHBoxLayout,
@@ -22,7 +22,8 @@ from qfluentwidgets import (
     RadioButton, Slider, SpinBox, StrongBodyLabel, ToggleButton, isDarkTheme,
 )
 
-from app.core.batch_processor import BatchWorker, plan_outputs
+from app.core import stamp_eraser
+from app.core.batch_processor import BatchWorker, EraseCheckWorker, plan_outputs
 from app.core.imaging import (
     DATE_FORMATS, FONTS, POSITIONS, final_size, with_defaults,
 )
@@ -58,6 +59,8 @@ IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff);;All Files
 
 
 class PhotosTab(QWidget):
+    photos_done = pyqtSignal(int)       # so many photos were processed just now
+
     def __init__(self, library, thumbs, settings, parent=None):
         super().__init__(parent)
         self.library = library
@@ -67,6 +70,12 @@ class PhotosTab(QWidget):
         self._wm_color = COLOR_PRESETS["White"]
         self._preview_token = 0
         self._preview_path: str | None = None
+        self._preview_meta: dict = {}
+        # what the user changed about the areas to erase (see stamp_eraser.find_and_fill)
+        self._erase_excluded: dict[str, list] = {}
+        self._erase_rects: dict[str, list] = {}
+        self._erase_shared: list = []
+        self._check_worker: EraseCheckWorker | None = None
 
         self._renderer = PreviewRenderer(self)
         self._renderer.rendered.connect(self._on_preview_rendered)
@@ -102,6 +111,7 @@ class PhotosTab(QWidget):
 
         scroll, col = settings_column()
         self._build_resize_card(col)
+        self._build_erase_card(col)
         self._build_watermark_card(col)
         self._build_metadata_card(col)
         self._build_output_card(col)
@@ -116,6 +126,7 @@ class PhotosTab(QWidget):
         self._sync_watermark_mode_visibility()
         self._sync_date_mode()
         self._sync_wm_date_source()
+        self._sync_erase()
         self._on_overwrite_toggled(False)
         self._sync_format()
 
@@ -158,12 +169,18 @@ class PhotosTab(QWidget):
         head.addWidget(StrongBodyLabel("Preview"))
         self.lbl_preview_info = CaptionLabel("")
         head.addWidget(self.lbl_preview_info, 1)
+        self.btn_loupe = ToggleButton("Zoom to date")
+        self.btn_loupe.setToolTip("The erased date up close: before above, after below")
+        self.btn_loupe.toggled.connect(self._on_loupe_toggled)
+        head.addWidget(self.btn_loupe)
         self.btn_original = ToggleButton("Original")
         self.btn_original.setToolTip("Show the photo before changes")
-        self.btn_original.toggled.connect(lambda *_: self._schedule_preview())
+        self.btn_original.toggled.connect(self._on_original_toggled)
         head.addWidget(self.btn_original)
         lay.addLayout(head)
         self.preview = PreviewView()
+        self.preview.area_removed.connect(self._on_area_removed)
+        self.preview.rect_drawn.connect(self._on_rect_drawn)
         lay.addWidget(self.preview, 1)
         parent.addWidget(card)
 
@@ -254,6 +271,177 @@ class PhotosTab(QWidget):
         if text == "Custom W:H":
             return (self.spin_crop_w.value(), self.spin_crop_h.value())
         return CROP_PRESETS.get(text)
+
+    # ── Erase date ────────────────────────────────────────────────────────
+    def _build_erase_card(self, parent):
+        card, lay = make_card("Erase date")
+        self.cb_erase = CheckBox("Find and erase dates printed on the photos")
+        self.cb_erase.toggled.connect(self._sync_erase)
+        lay.addWidget(self.cb_erase)
+
+        self.erase_box = QWidget()
+        box = QVBoxLayout(self.erase_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+
+        self.lbl_erase_status = CaptionLabel("")
+        self.lbl_erase_status.setWordWrap(True)
+        box.addWidget(self.lbl_erase_status)
+
+        row = QHBoxLayout()
+        self.btn_select_area = ToggleButton(FluentIcon.EDIT, "Select area")
+        self.btn_select_area.setToolTip("Drag a rectangle on the photo around what to erase")
+        self.btn_select_area.toggled.connect(self._on_select_toggled)
+        self.btn_reset_areas = PushButton(FluentIcon.SYNC, "Reset")
+        self.btn_reset_areas.setToolTip("Bring back the areas found on this photo and drop the ones you marked on it")
+        self.btn_reset_areas.clicked.connect(self._reset_areas)
+        row.addWidget(self.btn_select_area)
+        row.addWidget(self.btn_reset_areas)
+        row.addStretch()
+        box.addLayout(row)
+
+        self.cb_erase_shared = CheckBox("Use the areas I select on every photo")
+        self.cb_erase_shared.setToolTip(
+            "A selected area is tied to its corner of the photo and erased on all of them")
+        box.addWidget(self.cb_erase_shared)
+
+        sens = QHBoxLayout()
+        sens.addWidget(BodyLabel("Sensitivity:"))
+        self.slider_erase_tol = Slider(Qt.Horizontal)
+        self.slider_erase_tol.setRange(15, 80)
+        self.slider_erase_tol.setValue(stamp_eraser.DEFAULT_TOLERANCE)
+        self.slider_erase_tol.setToolTip("Higher erases more around the digits; lower leaves more of the photo")
+        self.slider_erase_tol.valueChanged.connect(self._schedule_preview)
+        sens.addWidget(self.slider_erase_tol, 1)
+        box.addLayout(sens)
+
+        check = QHBoxLayout()
+        self.btn_check_all = PushButton(FluentIcon.SEARCH, "Check all photos")
+        self.btn_check_all.setToolTip("Look for dates on every photo and mark the ones where none is found")
+        self.btn_check_all.clicked.connect(self._check_all)
+        self.lbl_check = CaptionLabel("")
+        self.lbl_check.setWordWrap(True)
+        check.addWidget(self.btn_check_all)
+        check.addWidget(self.lbl_check, 1)
+        box.addLayout(check)
+
+        lay.addWidget(self.erase_box)
+        parent.addWidget(card)
+
+    def _erase_settings(self) -> dict | None:
+        if not self.cb_erase.isChecked():
+            return None
+        return {
+            "auto": True,
+            "tolerance": self.slider_erase_tol.value(),
+            "excluded": {k: list(v) for k, v in self._erase_excluded.items() if v},
+            "rects": {k: list(v) for k, v in self._erase_rects.items() if v},
+            "shared_rects": list(self._erase_shared),
+        }
+
+    def _sync_erase(self, *_):
+        on = self.cb_erase.isChecked()
+        self.erase_box.setVisible(on)
+        self.btn_loupe.setVisible(on)
+        if hasattr(self, "cb_wm_match"):
+            self.cb_wm_match.setVisible(on)
+        if not on:
+            if self.btn_select_area.isChecked():
+                self.btn_select_area.setChecked(False)
+            if self.btn_loupe.isChecked():
+                self.btn_loupe.setChecked(False)
+            self.grid.set_flagged(())
+            self.lbl_check.setText("")
+        if self.rb_wm_date.isChecked():
+            self._sync_watermark_mode_visibility()
+        self._schedule_preview()
+
+    def _on_select_toggled(self, on):
+        if on:
+            for other in (self.btn_loupe, self.btn_original):
+                if other.isChecked():
+                    other.blockSignals(True)
+                    other.setChecked(False)
+                    other.blockSignals(False)
+        self.preview.set_select_mode(on)
+        self._schedule_preview()
+
+    def _on_loupe_toggled(self, on):
+        if on:
+            for other in (self.btn_select_area, self.btn_original):
+                if other.isChecked():
+                    other.blockSignals(True)
+                    other.setChecked(False)
+                    other.blockSignals(False)
+            self.preview.set_select_mode(False)
+        self._schedule_preview()
+
+    def _on_original_toggled(self, on):
+        if on and self.btn_loupe.isChecked():
+            self.btn_loupe.blockSignals(True)
+            self.btn_loupe.setChecked(False)
+            self.btn_loupe.blockSignals(False)
+        self._schedule_preview()
+
+    def _on_area_removed(self, area: dict):
+        path = self._preview_path
+        if path is None:
+            return
+        if area["kind"] == "auto":      # remember a point inside it: found again, dropped again
+            l, t, r, b = area["box"]
+            self._erase_excluded.setdefault(path, []).append(((l + r) // 2, (t + b) // 2))
+        elif area["kind"] == "manual":
+            rects = self._erase_rects.get(path, [])
+            if 0 <= area["index"] < len(rects):
+                rects.pop(area["index"])
+        elif area["kind"] == "shared":
+            if 0 <= area["index"] < len(self._erase_shared):
+                self._erase_shared.pop(area["index"])
+        self._schedule_preview()
+
+    def _on_rect_drawn(self, l, t, r, b):
+        path = self._preview_path
+        size = self._preview_meta.get("src_size")
+        if path is None or not size:
+            return
+        ref = stamp_eraser.rect_ref((l, t, r, b), *size)
+        if self.cb_erase_shared.isChecked():
+            self._erase_shared.append(ref)
+        else:
+            self._erase_rects.setdefault(path, []).append(ref)
+        self.btn_select_area.setChecked(False)      # one area per press; also refreshes
+
+    def _reset_areas(self):
+        path = self._preview_path
+        if path is not None:
+            self._erase_excluded.pop(path, None)
+            self._erase_rects.pop(path, None)
+            self._schedule_preview()
+
+    def _check_all(self):
+        if self._check_worker is not None or not self.library.count():
+            return
+        self.btn_check_all.setEnabled(False)
+        self.lbl_check.setText("Checking...")
+        self._check_worker = EraseCheckWorker(self.library.paths(), self.build_config())
+        self._check_worker.progress.connect(
+            lambda i, n: self.lbl_check.setText(f"Checking {i}/{n}..."))
+        self._check_worker.done.connect(self._on_check_done)
+        self._check_worker.start()
+
+    def _on_check_done(self, found: dict):
+        self._check_worker = None
+        self.btn_check_all.setEnabled(True)
+        missing = [p for p, n in found.items() if n == 0]
+        self.grid.set_flagged(missing)
+        total = len(found)
+        if not missing:
+            self.lbl_check.setText(f"A date is found on all {total} photos.")
+        else:
+            self.lbl_check.setText(
+                f"Found on {total - len(missing)} of {total}. The other {len(missing)} "
+                "are marked ⚠ and selected: open each and select the area, if it has a date.")
+            self.grid.select_paths(missing)
 
     # ── Watermark ─────────────────────────────────────────────────────────
     def _build_watermark_card(self, parent):
@@ -368,6 +556,13 @@ class PhotosTab(QWidget):
         self.cb_shadow = CheckBox("Add shadow/outline")
         self.cb_shadow.toggled.connect(self._schedule_preview)
         grid.addWidget(self.cb_shadow, 6, 0, 1, 4)
+
+        self.cb_wm_match = CheckBox("Put it where the erased date was (same size and colour)")
+        self.cb_wm_match.setToolTip(
+            "Position, size and colour then come from the erased date; "
+            "photos where no date was erased use the settings above")
+        self.cb_wm_match.toggled.connect(self._schedule_preview)
+        grid.addWidget(self.cb_wm_match, 7, 0, 1, 4)
 
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
@@ -672,6 +867,7 @@ class PhotosTab(QWidget):
             "out_format": self.combo_format.currentData() or "same",
             "jpeg_quality": self.spin_quality.value(),
             "watermark_mode": "none",
+            "erase": self._erase_settings(),
         }
         if self.rb_wm_date.isChecked():
             cfg.update(
@@ -686,6 +882,7 @@ class PhotosTab(QWidget):
                 wm_shadow=self.cb_shadow.isChecked(),
                 wm_opacity=self.slider_opacity.value(),
                 wm_margin=self.spin_margin.value(),
+                wm_match_erased=self.cb_erase.isChecked() and self.cb_wm_match.isChecked(),
             )
         elif self.rb_wm_image.isChecked():
             cfg.update(
@@ -703,31 +900,64 @@ class PhotosTab(QWidget):
         if hasattr(self, "preview"):
             self._preview_timer.start()
 
+    def _preview_mode(self) -> str:
+        if self.btn_select_area.isChecked() or self.btn_original.isChecked():
+            return "original"       # areas are marked on the untouched, uncropped photo
+        if self.btn_loupe.isChecked():
+            return "loupe"
+        return "result"
+
     def _render_preview(self):
         path = self.grid.current_path()
         if path is None or not os.path.exists(path):
             self._preview_path = None
+            self._preview_meta = {}
             self._preview_token += 1
             self.preview.set_pixmap(None)
             self.lbl_preview_info.setText("")
+            self._update_erase_status()
             return
         self._preview_path = path
         self._preview_token += 1
         ratio = self.preview.devicePixelRatioF()
         side = int(max(self.preview.width(), self.preview.height(), 400) * ratio)
-        cfg = None if self.btn_original.isChecked() else self.build_config()
-        self._renderer.request(self._preview_token, path, cfg, max_side=min(side, 2400))
+        self._renderer.request(self._preview_token, path, self.build_config(),
+                               max_side=min(side, 2400), mode=self._preview_mode())
 
-    def _on_preview_rendered(self, token, image, out_w, out_h):
+    def _on_preview_rendered(self, token, image, out_w, out_h, meta):
         if token != self._preview_token or self._preview_path is None:
             return
-        self.preview.set_pixmap(QPixmap.fromImage(image))
+        self._preview_meta = meta
+        mode = meta.get("mode", "result")
+        loupe = mode == "loupe" and meta.get("view_box") is None
+        self.preview.set_pixmap(QPixmap.fromImage(image), view_box=meta.get("view_box"),
+                                areas=meta.get("areas", ()), upscale=3.0 if loupe else 1.0)
         name = Path(self._preview_path).name
-        src_w, src_h = self.thumbs.size_of(self._preview_path)
-        if self.btn_original.isChecked() or (src_w, src_h) in ((0, 0), (out_w, out_h)):
-            self.lbl_preview_info.setText(f"{name} · {out_w}×{out_h}")
+        src_w, src_h = meta.get("src_size", (0, 0))
+        final_w, final_h = final_size(src_w, src_h, self.build_config())
+        if mode == "original" or (src_w, src_h) == (final_w, final_h):
+            self.lbl_preview_info.setText(f"{name} · {src_w}×{src_h}")
         else:
-            self.lbl_preview_info.setText(f"{name} · {src_w}×{src_h} → {out_w}×{out_h}")
+            self.lbl_preview_info.setText(f"{name} · {src_w}×{src_h} → {final_w}×{final_h}")
+        self._update_erase_status()
+
+    def _update_erase_status(self):
+        if not self.cb_erase.isChecked():
+            return
+        if self._preview_path is None:
+            self.lbl_erase_status.setText("Add photos: dates are looked for automatically.")
+            return
+        areas = self._preview_meta.get("areas", [])
+        if self.btn_select_area.isChecked():
+            self.lbl_erase_status.setText("Drag a rectangle on the photo around what to erase.")
+        elif not areas:
+            self.lbl_erase_status.setText(
+                "No date found on this photo. If it has one, press Select area and mark it.")
+        else:
+            n = len(areas)
+            self.lbl_erase_status.setText(
+                f"{n} area{'s' if n != 1 else ''} on this photo will be erased. "
+                "The × on a frame keeps that area as it is.")
 
     def _on_preview_failed(self, token, message):
         if token == self._preview_token:
@@ -790,7 +1020,7 @@ class PhotosTab(QWidget):
         self.progress.setValue(int((current - 1) / total * 100) if total else 0)
         self.lbl_status.setText(f"Processing {current}/{total}: {name}")
 
-    def _on_done(self, written, errors):
+    def _on_done(self, written, errors, no_date):
         self._worker = None
         self.btn_process.setEnabled(True)
         self.btn_cancel.hide()
@@ -801,7 +1031,19 @@ class PhotosTab(QWidget):
         else:
             self._on_library_changed()
         n = len(written)
-        if not errors:
+        self.photos_done.emit(n)
+        self.grid.set_flagged(())
+        self.lbl_check.setText("")
+        if not errors and no_date:
+            self.lbl_status.setText(
+                f"Done. Processed {n}; no date was found on {len(no_date)} of them.")
+            shown = "\n".join(f"• {name}" for name in no_date[:15])
+            more = f"\n…and {len(no_date) - 15} more" if len(no_date) > 15 else ""
+            QMessageBox.information(
+                self, "No date found on some photos",
+                f"Processed {n} image(s). On {len(no_date)} of them no date was found, "
+                f"so nothing was erased there:\n\n{shown}{more}")
+        elif not errors:
             self.lbl_status.setText(f"Done. Processed {n} image{'s' if n != 1 else ''}.")
             InfoBar.success("Done", f"Processed {n} image{'s' if n != 1 else ''}.",
                             duration=4000, position=InfoBarPosition.BOTTOM,
@@ -824,4 +1066,7 @@ class PhotosTab(QWidget):
         if self._worker is not None:
             self._worker.cancel()
             self._worker.wait(5000)
+        if self._check_worker is not None:
+            self._check_worker.cancel()
+            self._check_worker.wait(5000)
         self._renderer.stop()

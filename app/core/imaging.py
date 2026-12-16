@@ -72,8 +72,11 @@ DEFAULTS = {
     "resize_w": 1920,
     "resize_h": 1080,
     "resize_keep_aspect": True,
+    # erase printed dates — None, or the settings of stamp_eraser.find_and_fill
+    "erase": None,
     # stamp — "none" | "date" | "image"
     "watermark_mode": "none",
+    "wm_match_erased": False,    # new date in place of the erased one: its spot, size and colour
     "wm_date_source": "fixed",   # "fixed" | "taken" (each photo's own date) | "file" (the dates set below)
     "wm_date_dt": None,
     "wm_date_format_index": 0,
@@ -262,22 +265,12 @@ def _anchor_xy(img_w, img_h, w, h, position, margin):
     return int(x), int(y)
 
 
-def stamp_text(img, text, cfg, px_scale: float = 1.0):
-    """Draw ``text`` on the image. ``px_scale`` shrinks pixel settings for a
-    preview that is smaller than the final image."""
-    if not text:
-        return img
-    color = tuple(cfg.get("wm_color", (255, 255, 255)))[:3]
-    font = resolve_font(cfg.get("wm_font", "Arial"),
-                        img.width * int(cfg.get("wm_font_size_pct", 5)) / 100)
-    margin = int(round(int(cfg.get("wm_margin", 20)) * px_scale))
-    alpha = max(0, min(255, int(int(cfg.get("wm_opacity", 100)) * 255 / 100)))
-
-    # Draw the text on its own tile and trim it to the ink, so the margin is
-    # measured from what is actually visible, not from the font's line box.
+def _text_tile(text, font, color, alpha, shadow: bool):
+    """The text on a transparent tile trimmed to its ink, so positions are
+    measured from what is actually visible, not from the font's line box."""
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     left, top, right, bottom = probe.textbbox((0, 0), text, font=font)
-    off = max(1, round(getattr(font, "size", 24) / 24)) if cfg.get("wm_shadow") else 0
+    off = max(1, round(getattr(font, "size", 24) / 24)) if shadow else 0
     pad = off + 4
     tile = Image.new("RGBA", (right - left + 2 * pad, bottom - top + 2 * pad), (0, 0, 0, 0))
     draw = ImageDraw.Draw(tile)
@@ -286,17 +279,54 @@ def stamp_text(img, text, cfg, px_scale: float = 1.0):
         draw.text((origin[0] + dx, origin[1] + dy), text, font=font, fill=(0, 0, 0, alpha))
     draw.text(origin, text, font=font, fill=(*color, alpha))
     ink = tile.getbbox()
-    if ink is None:
-        return img
-    tile = tile.crop(ink)
+    return tile.crop(ink) if ink else None
 
+
+def _paste_tile(img, tile, x, y):
     base = img if img.mode == "RGBA" else img.convert("RGBA")
-    x, y = _anchor_xy(base.width, base.height, tile.width, tile.height,
-                      cfg.get("wm_position"), margin)
     layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    layer.paste(tile, (x, y))
+    layer.paste(tile, (int(round(x)), int(round(y))))
     out = Image.alpha_composite(base, layer)
     return out if img.mode == "RGBA" else out.convert("RGB")
+
+
+def stamp_text(img, text, cfg, px_scale: float = 1.0, place=None):
+    """Draw ``text`` on the image. ``px_scale`` shrinks pixel settings for a
+    preview that is smaller than the final image.
+
+    ``place`` = ((l, t, r, b), colour): put the text where an erased date was —
+    same height, same colour, against the same side of the photo.
+    """
+    if not text:
+        return img
+    alpha = max(0, min(255, int(int(cfg.get("wm_opacity", 100)) * 255 / 100)))
+    family = cfg.get("wm_font", "Arial")
+    shadow = bool(cfg.get("wm_shadow"))
+
+    if place is not None:
+        (l, t, r, b), color = place
+        target = max(4.0, b - t)
+        size = target * 1.4
+        tile = None
+        for _ in range(3):              # settle the font size on the old glyph height
+            tile = _text_tile(text, resolve_font(family, size), tuple(color)[:3], alpha, shadow)
+            if tile is None or abs(tile.height - target) <= 1:
+                break
+            size *= target / tile.height
+        if tile is None:
+            return img
+        x = r - tile.width if (l + r) / 2 > img.width / 2 else l
+        return _paste_tile(img, tile, x, b - tile.height)
+
+    color = tuple(cfg.get("wm_color", (255, 255, 255)))[:3]
+    font = resolve_font(family, img.width * int(cfg.get("wm_font_size_pct", 5)) / 100)
+    margin = int(round(int(cfg.get("wm_margin", 20)) * px_scale))
+    tile = _text_tile(text, font, color, alpha, shadow)
+    if tile is None:
+        return img
+    x, y = _anchor_xy(img.width, img.height, tile.width, tile.height,
+                      cfg.get("wm_position"), margin)
+    return _paste_tile(img, tile, x, y)
 
 
 def stamp_image(img, cfg, px_scale: float = 1.0):
@@ -350,34 +380,145 @@ def stamp_datetime(cfg: dict, taken: datetime | None) -> datetime:
     return cfg.get("wm_date_dt") or taken or datetime.now()
 
 
-def apply_stamp(img, cfg, px_scale: float = 1.0, taken: datetime | None = None):
+def apply_stamp(img, cfg, px_scale: float = 1.0, taken: datetime | None = None, place=None):
     mode = cfg.get("watermark_mode", "none")
     if mode == "date":
         dt = stamp_datetime(cfg, taken)
         return stamp_text(img, format_date(dt, int(cfg.get("wm_date_format_index", 0))),
-                          cfg, px_scale)
+                          cfg, px_scale, place if cfg.get("wm_match_erased") else None)
     if mode == "image":
         return stamp_image(img, cfg, px_scale)
     return img
 
 
+# ── Erasing printed dates ─────────────────────────────────────────────────────
+def erase_hits(path, cfg: dict, img: Image.Image | None = None) -> list:
+    """Areas to erase on this photo with their repaired patches (see
+    stamp_eraser). ``img`` is the upright full-size photo if already open."""
+    erase = cfg.get("erase")
+    if not erase:
+        return []
+    import numpy as np
+    from app.core import stamp_eraser
+    if not stamp_eraser.is_active(erase):
+        return []
+
+    def load():
+        full = img if img is not None else open_image(path)[0]
+        return np.asarray(full.convert("RGB"))
+
+    return stamp_eraser.find_and_fill(path, erase, load)
+
+
+def paste_hits(img: Image.Image, hits, scale: float = 1.0) -> Image.Image:
+    """Put the repaired patches into the photo (``scale`` < 1 for a preview).
+    Only the erased pixels are replaced."""
+    for hit in hits:
+        l, t, r, b = hit.region
+        patch, mask = Image.fromarray(hit.patch), Image.fromarray(hit.mask)
+        if scale != 1.0:
+            size = (max(1, round((r - l) * scale)), max(1, round((b - t) * scale)))
+            patch, mask = patch.resize(size, Image.LANCZOS), mask.resize(size, Image.LANCZOS)
+        img.paste(patch, (round(l * scale), round(t * scale)), mask)
+    return img
+
+
+def match_place(hits, src_w: int, src_h: int, cfg: dict, scale: float = 1.0):
+    """Where a new date goes to take the place of the erased one, in the
+    coordinates of the final image times ``scale``; None if there is no erased
+    date or the crop removes its spot."""
+    hit = next((h for h in hits if h.strokes), None)
+    if hit is None:
+        return None
+    cl, ct, cr, cb = crop_box(src_w, src_h, cfg.get("crop_ratio"))
+    l, t, r, b = hit.ink_box
+    if l < cl or t < ct or r > cr or b > cb:
+        return None
+    fw, fh = resized_size(cr - cl, cb - ct, cfg)
+    sx, sy = fw / (cr - cl) * scale, fh / (cb - ct) * scale
+    return ((l - cl) * sx, (t - ct) * sy, (r - cl) * sx, (b - ct) * sy), hit.color
+
+
 # ── Pipelines ─────────────────────────────────────────────────────────────────
-def process_image(img: Image.Image, cfg: dict, taken: datetime | None = None) -> Image.Image:
-    """Full-quality result: crop → resize → stamp."""
+def process_image(img: Image.Image, cfg: dict, taken: datetime | None = None,
+                  hits=()) -> Image.Image:
+    """Full-quality result: erase → crop → resize → stamp."""
+    src_w, src_h = img.size
+    img = paste_hits(img, hits)
     img = crop_center(img, cfg.get("crop_ratio"))
     img = resize(img, cfg)
-    return apply_stamp(img, cfg, taken=taken)
+    return apply_stamp(img, cfg, taken=taken, place=match_place(hits, src_w, src_h, cfg))
 
 
-def render_preview(path, cfg: dict, max_side: int = 1400) -> tuple[Image.Image, tuple[int, int]]:
+def _area_list(hits) -> list[dict]:
+    return [{"box": h.box, "kind": h.kind, "index": h.index, "strokes": h.strokes} for h in hits]
+
+
+def _labelled(img: Image.Image, text: str) -> Image.Image:
+    draw = ImageDraw.Draw(img)
+    font = resolve_font("Arial", max(13, img.height * 0.09))
+    l, t, r, b = draw.textbbox((0, 0), text, font=font)
+    draw.rectangle((0, 0, r - l + 16, b - t + 12), fill=(0, 0, 0))
+    draw.text((8 - l, 6 - t), text, font=font, fill=(255, 255, 255))
+    return img
+
+
+def render_loupe(path, cfg: dict):
+    """The erased date up close: the photo before, above the photo after.
+    None when nothing is erased on this photo."""
+    full, info = open_image(path)
+    hits = erase_hits(path, cfg, full)
+    if not hits:
+        return None
+    hit = hits[0]
+    l, t, r, b = hit.ink_box
+    pad_x, pad_y = max(60, int(2.5 * hit.glyph_h)), max(40, int(1.6 * hit.glyph_h))
+    if not hit.strokes:
+        pad_x, pad_y = max(60, (r - l) // 3), max(40, (b - t) // 2)
+    area = (max(0, l - pad_x), max(0, t - pad_y), min(full.width, r + pad_x), min(full.height, b + pad_y))
+    before = full.convert("RGB").crop(area)
+    after = paste_hits(full.copy(), hits)
+    out_w, out_h = final_size(full.width, full.height, cfg)
+    cl, ct, cr, cb = crop_box(full.width, full.height, cfg.get("crop_ratio"))
+    if (cl, ct, cr, cb) == (0, 0, full.width, full.height):
+        # same framing as the result, so the new stamp can be shown too
+        k = full.width / out_w
+        place = match_place(hits, full.width, full.height, cfg, scale=k)
+        after = apply_stamp(after, cfg, k, taken=date_taken(path, info.exif), place=place)
+    after = after.convert("RGB").crop(area)
+    gap = 6
+    sheet = Image.new("RGB", (before.width, before.height * 2 + gap), (128, 128, 128))
+    sheet.paste(_labelled(before, "Before"), (0, 0))
+    sheet.paste(_labelled(after, "After"), (0, before.height + gap))
+    return sheet
+
+
+def render_preview(path, cfg: dict, max_side: int = 1400, mode: str = "result"):
     """Fast look-alike of ``process_file`` for the screen.
 
-    Returns (preview image, size the saved file will have). The stamp is drawn
-    at preview scale, so its proportions match the final image.
+    Returns (image, size the saved file will have, meta). The stamp is drawn at
+    preview scale, so its proportions match the final image. ``mode``:
+    "result", "original" (the untouched photo) or "loupe" (the erased date up
+    close, before above after). ``meta`` tells the view what it is showing:
+    "src_size", "view_box" (the part of the original in the image, or None)
+    and "areas" (what is erased on this photo).
     """
     full_w, full_h = image_size(path)
     out_w, out_h = final_size(full_w, full_h, cfg)
+    hits = erase_hits(path, cfg)
+    meta = {"src_size": (full_w, full_h), "areas": _area_list(hits), "view_box": None}
+
+    if mode == "loupe" and hits:
+        sheet = render_loupe(path, cfg)
+        if sheet is not None:
+            return sheet, (out_w, out_h), meta
     img, info = open_image(path, max_side=max_side)
+    if mode == "original":
+        meta["view_box"] = (0, 0, full_w, full_h)
+        return img, (full_w, full_h), meta
+
+    img = paste_hits(img, hits, scale=img.width / full_w)
+    meta["view_box"] = crop_box(full_w, full_h, cfg.get("crop_ratio"))
     img = crop_center(img, cfg.get("crop_ratio"))
     # The preview can't show more pixels than the result will have.
     limit = min(max_side, max(out_w, out_h))
@@ -389,7 +530,9 @@ def render_preview(path, cfg: dict, max_side: int = 1400) -> tuple[Image.Image, 
         k = min(img.width / out_w, img.height / out_h)
         img = img.resize((max(1, round(out_w * k)), max(1, round(out_h * k))), Image.LANCZOS)
     px_scale = img.width / out_w if out_w else 1.0
-    return apply_stamp(img, cfg, px_scale, taken=date_taken(path, info.exif)), (out_w, out_h)
+    place = match_place(hits, full_w, full_h, cfg, scale=px_scale)
+    img = apply_stamp(img, cfg, px_scale, taken=date_taken(path, info.exif), place=place)
+    return img, (out_w, out_h), meta
 
 
 def output_path(src, out_dir, cfg: dict) -> Path:
@@ -505,14 +648,17 @@ def apply_file_dates(dst, cfg: dict, source_times=None) -> None:
             pass
 
 
-def process_file(src, dst, cfg: dict) -> None:
-    """Read ``src``, apply every enabled step, write ``dst`` (may equal ``src``)."""
+def process_file(src, dst, cfg: dict) -> dict:
+    """Read ``src``, apply every enabled step, write ``dst`` (may equal ``src``).
+    Returns {"erase_wanted": bool, "erased": number of areas erased}."""
     cfg = with_defaults(cfg)
     times = _file_times(src)
     img, info = open_image(src)
-    img = process_image(img, cfg, taken=date_taken(src, info.exif))
+    hits = erase_hits(src, cfg, img)
+    img = process_image(img, cfg, taken=date_taken(src, info.exif), hits=hits)
     save_image(img, dst, info, cfg)
     apply_file_dates(dst, cfg, source_times=times)
+    return {"erase_wanted": bool(cfg.get("erase")), "erased": len(hits)}
 
 
 def estimate_size(path, max_w, max_h):

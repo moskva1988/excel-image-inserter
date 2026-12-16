@@ -102,15 +102,17 @@ class ThumbCache(QObject):
 class PreviewRenderer(QThread):
     """Renders the processed preview; only the newest request matters."""
 
-    rendered = pyqtSignal(int, QImage, int, int)   # token, image, final w, final h
+    rendered = pyqtSignal(int, QImage, int, int, object)   # token, image, final w, final h, meta
     failed = pyqtSignal(int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._jobs: queue.Queue = queue.Queue()
 
-    def request(self, token: int, path: str, cfg: dict | None, max_side: int = 1400):
-        self._jobs.put((token, path, cfg, max_side))
+    def request(self, token: int, path: str, cfg: dict, max_side: int = 1400,
+                mode: str = "result"):
+        """``mode``: "result", "original" or "loupe" (see imaging.render_preview)."""
+        self._jobs.put((token, path, cfg, max_side, mode))
 
     def run(self):
         while True:
@@ -119,14 +121,11 @@ class PreviewRenderer(QThread):
                 job = self._jobs.get()
             if job is None:
                 return
-            token, path, cfg, max_side = job
+            token, path, cfg, max_side, mode = job
             try:
-                if cfg is None:     # the untouched original
-                    img, _ = imaging.open_image(path, max_side=max_side)
-                    w, h = imaging.image_size(path)
-                else:
-                    img, (w, h) = imaging.render_preview(path, cfg, max_side=max_side)
-                self.rendered.emit(token, pil_to_qimage(img), w, h)
+                img, (w, h), meta = imaging.render_preview(path, cfg, max_side=max_side, mode=mode)
+                meta["mode"] = mode
+                self.rendered.emit(token, pil_to_qimage(img), w, h, meta)
             except Exception as e:
                 self.failed.emit(token, str(e))
 

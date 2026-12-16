@@ -92,7 +92,7 @@ def test_preview_matches_final_proportions(tmp_path):
         "watermark_mode": "date", "wm_date_dt": datetime(2025, 1, 13),
         "wm_margin": 100, "wm_font_size_pct": 5,
     })
-    preview, out_size = imaging.render_preview(src, cfg, max_side=1000)
+    preview, out_size, _meta = imaging.render_preview(src, cfg, max_side=1000)
     assert out_size == (4000, 3000) and preview.size == (1000, 750)
     box = preview.convert("L").point(lambda v: 255 if v > 8 else 0).getbbox()
     assert box[2] == 1000 - 25 and box[3] == 750 - 25       # 100 px margin at 1/4 scale
@@ -101,7 +101,7 @@ def test_preview_matches_final_proportions(tmp_path):
 def test_preview_never_exceeds_result(tmp_path):
     src = make_photo(tmp_path / "a.jpg")
     cfg = imaging.with_defaults({"resize_mode": "long_side", "resize_long_side": 400})
-    preview, out_size = imaging.render_preview(src, cfg, max_side=1400)
+    preview, out_size, _meta = imaging.render_preview(src, cfg, max_side=1400)
     assert out_size == (400, 300) and preview.size == (400, 300)
 
 
