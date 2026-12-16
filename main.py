@@ -46,7 +46,27 @@ def _load_initial_theme():
     setTheme(mapping.get(pref, Theme.AUTO))
 
 
+def self_check() -> int:
+    """``--self-check [report file]``: see app/selfcheck.py. A windowed program
+    has no console, so the report goes to a file when one is named."""
+    from app import selfcheck
+    target = sys.argv[sys.argv.index("--self-check") + 1:]
+    lines = []
+
+    def report(line):
+        lines.append(line)
+        print(line, flush=True)
+
+    code = selfcheck.run(report)
+    if target:
+        with open(target[0], "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    return code
+
+
 def main():
+    if "--self-check" in sys.argv:
+        sys.exit(self_check())
     app = QApplication(sys.argv)
     _load_initial_theme()
     win = MainWindow()

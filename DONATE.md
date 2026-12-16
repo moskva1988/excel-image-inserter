@@ -1,7 +1,7 @@
-# Support Excel Image Inserter
+# Support Image Manager
 
-This tool is free and open-source. If it saves you hours of manual photo
-insertion, consider chipping in — it helps cover development time and
+This tool is free and open-source. If it saves you hours of manual work
+with photos, consider chipping in — it helps cover development time and
 future features (CLI mode, plan templates, drag-reorder).
 
 ## Ways to donate

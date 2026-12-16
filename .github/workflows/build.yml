@@ -1,11 +1,66 @@
 name: Build
 
+# A tag "v*" builds and publishes a release. "Run workflow" on any branch only
+# builds: the programs are kept as artifacts of the run, nothing is published.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 
 jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Run the tests
+        run: python -m pytest -q
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          pip install pyinstaller
+          pip install -r requirements.txt
+      - name: Build ImageManager.exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name "ImageManager" --icon icon.ico
+          --collect-all qfluentwidgets --collect-all rdocx --collect-data docx
+          --hidden-import=cv2 --hidden-import=segno --hidden-import=piexif
+          --hidden-import=win32file --hidden-import=win32con --hidden-import=pywintypes
+          --hidden-import=pythoncom --hidden-import=win32com.client
+          main.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: dist/ImageManager.exe
+      - name: Self-check the packaged program
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP "selfcheck.txt"
+          $p = Start-Process -FilePath "dist\ImageManager.exe" -ArgumentList "--self-check", $report -Wait -PassThru
+          if (Test-Path $report) { Get-Content $report }
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $report)) {
+            $log = Join-Path $env:TEMP "image-manager.log"
+            if (Test-Path $log) { Get-Content $log -Tail 120 }
+            Write-Error "The packaged program did not pass its self-check (exit code $($p.ExitCode))"
+            exit 1
+          }
+
   build-macos:
     runs-on: macos-latest
     steps:
@@ -20,7 +75,6 @@ jobs:
       - name: Create .icns icon
         run: |
           mkdir -p icon.iconset
-          pip install Pillow
           python3 -c "
           from PIL import Image
           img = Image.open('icon.png')
@@ -36,44 +90,37 @@ jobs:
               resized.save(f'icon.iconset/{name}')
           "
           iconutil -c icns icon.iconset
-      - name: Build .app
+      - name: Build Image Manager.app
         run: |
-          pyinstaller --windowed \
-            --name "Excel Image Inserter" \
+          pyinstaller --noconfirm --windowed \
+            --name "Image Manager" \
             --icon icon.icns \
-            --collect-all qfluentwidgets \
-            --hidden-import=piexif \
+            --collect-all qfluentwidgets --collect-all rdocx --collect-data docx \
+            --hidden-import=cv2 --hidden-import=segno --hidden-import=piexif \
             main.py
       - name: Zip .app
         run: |
           cd dist
-          zip -r "Excel-Image-Inserter-macOS.zip" "Excel Image Inserter.app"
+          ditto -c -k --keepParent "Image Manager.app" "Image-Manager-macOS.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-build
-          path: dist/Excel-Image-Inserter-macOS.zip
-
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install dependencies
+          path: dist/Image-Manager-macOS.zip
+      - name: Self-check the packaged program
+        timeout-minutes: 5
         run: |
-          pip install pyinstaller
-          pip install -r requirements.txt
-      - name: "Build .exe (DEBUG: --console for stdout/stderr capture)"
-        run: |
-          pyinstaller --onefile --console --name "ExcelImageInserter" --icon icon.ico --collect-all qfluentwidgets --hidden-import=win32file --hidden-import=win32con --hidden-import=pywintypes --hidden-import=piexif main.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-build
-          path: dist/ExcelImageInserter.exe
+          report="$RUNNER_TEMP/selfcheck.txt"
+          code=0
+          "dist/Image Manager.app/Contents/MacOS/Image Manager" --self-check "$report" || code=$?
+          cat "$report" 2>/dev/null || true
+          if [ "$code" -ne 0 ] || [ ! -f "$report" ]; then
+            tail -n 120 "${TMPDIR:-/tmp}/image-manager.log" 2>/dev/null || true
+            echo "The packaged program did not pass its self-check (exit code $code)"
+            exit 1
+          fi
 
   release:
-    needs: [build-macos, build-windows]
+    needs: [tests, build-macos, build-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
@@ -90,5 +137,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/Excel-Image-Inserter-macOS.zip
-            artifacts/ExcelImageInserter.exe
+            artifacts/Image-Manager-macOS.zip
+            artifacts/ImageManager.exe
