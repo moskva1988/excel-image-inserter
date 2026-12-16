@@ -24,7 +24,7 @@ from app.core import imaging
 from app.core.imaging import estimate_size
 from app.core.models import CROP_PRESETS
 from app.core.sheet_layout import plan_sheet
-from app.core.sheet_view import load_snapshot
+from app.core.sheet_view import load_snapshot, take_out_pictures
 from app.ui.grid_preview import GridPreview
 from app.ui.groups_panel import GroupsPanel
 from app.ui.widgets import make_card, settings_column
@@ -65,6 +65,9 @@ class ExcelTab(QWidget):
         self._snapshot = None               # the chosen sheet as it is in the file
         self._snapshot_of: tuple | None = None
         self._snapshot_state = ""           # "", "loading", "shown", "failed"
+        # pictures the sheet had before (PictureView.index):
+        self._deleted: set[int] = set()     # to go from the sheet
+        self._taken: set[int] = set()       # saved as files and put on the list instead
         self._loaders: list[SnapshotLoader] = []
         self.worker = None
         self._build_ui()
@@ -204,6 +207,17 @@ class ExcelTab(QWidget):
             b.setFixedSize(28, 28)
         self.btn_zoom_out.setToolTip("Zoom out (Ctrl + wheel)")
         self.btn_zoom_in.setToolTip("Zoom in (Ctrl + wheel)")
+        self.btn_restore = PushButton(getattr(FluentIcon, "RETURN", FluentIcon.CANCEL), "Put back")
+        self.btn_restore.setToolTip("Put the pictures you deleted from the sheet back")
+        self.btn_restore.clicked.connect(self._restore_deleted)
+        self.btn_restore.hide()
+        head.addWidget(self.btn_restore)
+        self.btn_apply = PushButton(FluentIcon.SAVE, "Save without them")
+        self.btn_apply.setToolTip("Save the workbook without the pictures you deleted or took out;\n"
+                                  "no photos are inserted")
+        self.btn_apply.clicked.connect(self._save_without_them)
+        self.btn_apply.hide()
+        head.addWidget(self.btn_apply)
         head.addWidget(self.btn_zoom_out)
         head.addWidget(self.lbl_zoom)
         head.addWidget(self.btn_zoom_in)
@@ -212,7 +226,11 @@ class ExcelTab(QWidget):
         self.grid_preview = GridPreview(self.thumbs)
         self.grid_preview.setToolTip(
             "Drag the new photos to move the whole block to another cell.\n"
-            "Drop a photo on another one to swap them.")
+            "Drop a photo on another one to swap them.\n"
+            "Point at a picture the sheet already has: the buttons in its corner\n"
+            "delete it or take it out to the list.")
+        self.grid_preview.picture_removed.connect(self._on_picture_removed)
+        self.grid_preview.picture_taken.connect(self._on_picture_taken)
         self.grid_preview.start_cell_dragged.connect(self._on_start_cell_dragged)
         self.grid_preview.photos_swapped.connect(self.library.swap)
         self.btn_zoom_out.clicked.connect(lambda: self.grid_preview.step_zoom(-1))
@@ -469,7 +487,9 @@ class ExcelTab(QWidget):
             return
         self._snapshot_of = wanted
         self._snapshot = None
+        self._deleted, self._taken = set(), set()
         self.grid_preview.set_snapshot(None)
+        self._show_gone()
         if wanted is None:
             self._snapshot_state = ""
         else:
@@ -488,6 +508,56 @@ class ExcelTab(QWidget):
         self._snapshot_state = "shown" if snapshot is not None else "failed"
         self.grid_preview.set_snapshot(snapshot)
         self._on_settings_changed()
+
+    # ── The pictures the sheet had before ─────────────────────────────────
+    def _show_gone(self):
+        gone = self._deleted | self._taken
+        self.grid_preview.set_gone(gone)
+        self.btn_restore.setVisible(bool(self._deleted))
+        self.btn_restore.setText(f"Put back {len(self._deleted)} deleted")
+        self.btn_apply.setVisible(bool(gone))
+
+    def _on_picture_removed(self, index: int):
+        self._deleted.add(index)
+        self._show_gone()
+
+    def _restore_deleted(self):
+        self._deleted.clear()
+        self._show_gone()
+
+    def _on_picture_taken(self, index: int):
+        """Save a picture of the sheet as a file beside the workbook and put it on the list."""
+        if self._snapshot_of is None:
+            return
+        path, sheet = self._snapshot_of
+        folder = Path(path).with_name(f"{Path(path).stem} - photos")
+        try:
+            files = take_out_pictures(path, sheet, [index], str(folder))
+        except Exception as e:
+            QMessageBox.warning(self, "Not taken out", f"The picture could not be saved as a file: {e}")
+            return
+        if not files:
+            return
+        self._taken.add(index)
+        self.library.add(list(files.values()))
+        self._show_gone()
+        self.lbl_status.setText(f"Saved to the folder “{folder.name}” and put on the list.")
+
+    def _save_without_them(self):
+        """Save the workbook with the deleted pictures gone and nothing put in."""
+        if self._snapshot_of is None or self.worker is not None and self.worker.isRunning():
+            return
+        path, sheet = self._snapshot_of
+        self._only_removing = True
+        self.btn_insert.setEnabled(False)
+        self.btn_apply.setEnabled(False)
+        self.progress.setValue(0)
+        self.worker = InsertWorker({"excel_path": path, "save_path": path, "sheet_new": False,
+                                    "sheet_name": sheet, "only_remove": True,
+                                    "remove_images": sorted(self._deleted | self._taken)})
+        self.worker.status.connect(self.lbl_status.setText)
+        self.worker.finished.connect(self._on_finished)
+        self.worker.start()
 
     def _on_start_cell_dragged(self, col: int, row: int):
         """The block was dropped on another cell in the preview."""
@@ -712,7 +782,9 @@ class ExcelTab(QWidget):
             sheet_new=sheet_new,
             sheet_name=sheet_name,
             insert_after_name=insert_after_name,
+            remove_images=sorted(self._deleted | self._taken) if not sheet_new else [],
         )
+        self._only_removing = False
 
         self.btn_insert.setEnabled(False)
         self.progress.setValue(0)
@@ -724,16 +796,21 @@ class ExcelTab(QWidget):
 
     def _on_finished(self, error):
         self.btn_insert.setEnabled(True)
+        self.btn_apply.setEnabled(True)
+        only_removing = getattr(self, "_only_removing", False)
         if error:
             self.lbl_status.setText(f"Error: {error}")
-            QMessageBox.critical(self, "Error", error)
+            QMessageBox.critical(self, "Error", f"{error}\n\nIf the workbook is open in Excel, "
+                                 "close it and try again." if only_removing else error)
         else:
             self.progress.setValue(100)
             self.lbl_status.setText("Done!")
-            self.photos_done.emit(self.library.count())
+            if not only_removing:
+                self.photos_done.emit(self.library.count())
             self._snapshot_of = None        # the file has changed: show it as it is now
             self._reload_snapshot()
-            InfoBar.success("Done", "Images inserted into the workbook.", duration=4000,
+            InfoBar.success("Done", "The workbook is saved without those pictures." if only_removing
+                            else "Images inserted into the workbook.", duration=4000,
                             position=InfoBarPosition.BOTTOM, parent=self.window())
 
     # ── Theme / shutdown ──────────────────────────────────────────────────

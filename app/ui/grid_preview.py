@@ -12,10 +12,10 @@ from __future__ import annotations
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPixmap
-from PyQt5.QtWidgets import QAbstractScrollArea, QFrame
+from PyQt5.QtWidgets import QAbstractScrollArea, QFrame, QMenu, QToolTip
 from openpyxl.utils import get_column_letter
 
-from qfluentwidgets import SmoothScrollDelegate, isDarkTheme, themeColor
+from qfluentwidgets import SmoothScrollDelegate, themeColor
 
 from app.core.imaging import crop_box
 from app.core.sheet_layout import Axis, DEFAULT_COL_PX, DEFAULT_ROW_PX, SheetPlan
@@ -32,6 +32,8 @@ class GridPreview(QAbstractScrollArea):
     zoom_changed = pyqtSignal(float)
     start_cell_dragged = pyqtSignal(int, int)       # new start column, row (1-based)
     photos_swapped = pyqtSignal(str, str)
+    picture_removed = pyqtSignal(int)               # a picture the sheet had (PictureView.index): delete it
+    picture_taken = pyqtSignal(int)                 # ... save it as a file and put it on the list
 
     def __init__(self, thumbs, parent=None):
         super().__init__(parent)
@@ -49,6 +51,9 @@ class GridPreview(QAbstractScrollArea):
         self._occupied: set[tuple] = set()
         self._pictures: list[tuple] = []        # (PictureView, QPixmap | None)
         self._photo_rects: list[tuple] = []     # (Placement, QRectF on screen)
+        self._picture_rects: list[tuple] = []   # (PictureView, QRectF on screen) of what the sheet had
+        self._gone: set[int] = set()            # of those, the ones taken off the sheet
+        self._hover_picture = None              # the one under the pointer: it shows its buttons
         self._drag = None
         self.setFrameShape(QFrame.NoFrame)
         self.setMinimumHeight(140)
@@ -74,6 +79,41 @@ class GridPreview(QAbstractScrollArea):
                 pm = QPixmap.fromImage(pil_to_qimage(pic.image)) if pic.image is not None else None
                 self._pictures.append((pic, pm))
         self._origin = None             # show the start cell on the new sheet
+        self._gone, self._hover_picture = set(), None
+
+    def set_gone(self, numbers):
+        """Pictures of the sheet that are deleted or taken out: no longer shown."""
+        self._gone = set(numbers)
+        self._hover_picture = None
+        self.viewport().update()
+
+    # ── The pictures the sheet had before ─────────────────────────────────
+    def _picture_at(self, pos):
+        for pic, rect in reversed(self._picture_rects):
+            if rect.contains(QPointF(pos)):
+                return pic, rect
+        return None
+
+    def _picture_buttons(self, rect: QRectF) -> tuple[QRectF, QRectF]:
+        """(delete, take out): two round buttons in the picture's top right corner."""
+        side = 20.0
+        cross = QRectF(rect.right() - side - 3, rect.top() + 3, side, side)
+        return cross, cross.translated(-side - 4, 0)
+
+    def _hovered(self):
+        """(PictureView, its rect) of the picture whose buttons are shown."""
+        return next(((pic, rect) for pic, rect in self._picture_rects
+                     if pic.index == self._hover_picture), None)
+
+    def contextMenuEvent(self, event):
+        pos = self.viewport().mapFromGlobal(event.globalPos())
+        hit = self._picture_at(pos) if self._photo_at(pos) is None else None
+        if hit is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("Take it out to the list", lambda: self.picture_taken.emit(hit[0].index))
+        menu.addAction("Delete it from the sheet", lambda: self.picture_removed.emit(hit[0].index))
+        menu.exec_(event.globalPos())
 
     def set_plan(self, plan: SheetPlan | None, crop_ratio=None):
         self._plan = plan
@@ -199,6 +239,13 @@ class GridPreview(QAbstractScrollArea):
         return None
 
     def mousePressEvent(self, event):
+        shown = self._hovered() if event.button() == Qt.LeftButton else None
+        if shown is not None:
+            cross, take = self._picture_buttons(shown[1])
+            if cross.contains(QPointF(event.pos())):
+                return self.picture_removed.emit(shown[0].index)
+            if take.contains(QPointF(event.pos())):
+                return self.picture_taken.emit(shown[0].index)
         place = self._photo_at(event.pos()) if event.button() == Qt.LeftButton else None
         if place is None or self._plan is None:
             return super().mousePressEvent(event)
@@ -210,7 +257,21 @@ class GridPreview(QAbstractScrollArea):
         drag = self._drag
         if drag is None:
             over = self._photo_at(event.pos()) is not None
-            self.viewport().setCursor(Qt.OpenHandCursor if over else Qt.ArrowCursor)
+            hit = None if over else self._picture_at(event.pos())
+            hovered = hit[0].index if hit is not None else None
+            if hovered != self._hover_picture:
+                self._hover_picture = hovered
+                self.viewport().update()
+            on_button = None
+            if hit is not None:
+                cross, take = self._picture_buttons(hit[1])
+                on_button = "Delete this picture from the sheet" if cross.contains(QPointF(event.pos())) else \
+                    "Take it out: save it as a file and put it on the list" \
+                    if take.contains(QPointF(event.pos())) else None
+            if on_button:
+                QToolTip.showText(event.globalPos(), on_button, self.viewport())
+            self.viewport().setCursor(Qt.OpenHandCursor if over else
+                                      Qt.PointingHandCursor if on_button else Qt.ArrowCursor)
             return super().mouseMoveEvent(event)
         if not drag["active"] and (event.pos() - drag["from"]).manhattanLength() < 6:
             return
@@ -246,15 +307,16 @@ class GridPreview(QAbstractScrollArea):
         p = QPainter(self.viewport())
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
-        dark = isDarkTheme()
-        sheet_bg = QColor("#1f1f1f") if dark else QColor("#ffffff")
-        head_bg = QColor("#333333") if dark else QColor("#ececec")
-        corner_bg = QColor("#3d3d3d") if dark else QColor("#dddddd")
-        line_col = QColor("#3a3a3a") if dark else QColor("#dcdcdc")
-        divider_col = QColor("#666666") if dark else QColor("#a8a8a8")
-        text_col = QColor("#e4e4e4") if dark else QColor("#222222")
-        link_col = QColor("#6cb6ff") if dark else QColor("#0563c1")
-        border_col = QColor("#bdbdbd") if dark else QColor("#404040")
+        # The sheet looks the same in the light and the dark theme: Excel's own
+        # sheet stays white, and so does the file.
+        sheet_bg = QColor("#ffffff")
+        head_bg = QColor("#ececec")
+        corner_bg = QColor("#dddddd")
+        line_col = QColor("#dcdcdc")
+        divider_col = QColor("#a8a8a8")
+        text_col = QColor("#222222")
+        link_col = QColor("#0563c1")
+        border_col = QColor("#404040")
         accent = themeColor()
 
         view = self.viewport().rect()
@@ -332,7 +394,7 @@ class GridPreview(QAbstractScrollArea):
                 if cell.color is not None:
                     p.setPen(QColor(*cell.color))
                 else:
-                    p.setPen(QColor("#222222") if cell.fill is not None and sum(cell.fill) > 380
+                    p.setPen(QColor("#ffffff") if cell.fill is not None and sum(cell.fill) <= 380
                              else text_col)
                 flags = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter,
                          "right": Qt.AlignRight}[cell.align] | Qt.AlignVCenter
@@ -340,8 +402,12 @@ class GridPreview(QAbstractScrollArea):
                 p.setClipRect(clip.intersected(area))
                 p.drawText(clip.adjusted(3, 0, -3, 0) if cell.align != "center" else rect, flags, cell.text)
                 p.restore()
+            self._picture_rects = []
             for pic, pm in self._pictures:
+                if pic.index in self._gone:
+                    continue
                 rect = on_screen(*self._picture_sheet_rect(pic))
+                self._picture_rects.append((pic, rect.translated(rw, hh)))
                 if not rect.intersects(area):
                     continue
                 if pm is not None:
@@ -432,6 +498,29 @@ class GridPreview(QAbstractScrollArea):
         p.restore()
 
         # ── pinned headers ──
+        shown = self._hovered() if self._drag is None else None
+        if shown is not None:                       # what can be done with a picture the sheet had
+            p.save()
+            p.setClipRect(rw, hh, view.width() - rw, view.height() - hh)
+            p.setPen(QPen(accent, 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(shown[1])
+            cross, take = self._picture_buttons(shown[1])
+            for button in (cross, take):
+                p.setPen(QPen(QColor(0, 0, 0, 110), 1))
+                p.setBrush(QColor("#ffffff"))
+                p.drawEllipse(button)
+            p.setPen(QPen(QColor("#202020"), 1.7, Qt.SolidLine, Qt.RoundCap))
+            c, a = cross.center(), 4.0
+            p.drawLine(QPointF(c.x() - a, c.y() - a), QPointF(c.x() + a, c.y() + a))
+            p.drawLine(QPointF(c.x() - a, c.y() + a), QPointF(c.x() + a, c.y() - a))
+            c = take.center()                       # an arrow out of a tray
+            p.drawLine(QPointF(c.x(), c.y() + 2), QPointF(c.x(), c.y() - 5))
+            p.drawLine(QPointF(c.x() - 3, c.y() - 2), QPointF(c.x(), c.y() - 5))
+            p.drawLine(QPointF(c.x() + 3, c.y() - 2), QPointF(c.x(), c.y() - 5))
+            p.drawLine(QPointF(c.x() - 5, c.y() + 5), QPointF(c.x() + 5, c.y() + 5))
+            p.restore()
+
         start = (plan.start_col, plan.start_row) if plan is not None else (0, 0)
         if self._drag and self._drag["active"] and self._drag["start"]:
             start = self._drag["start"]

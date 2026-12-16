@@ -97,6 +97,15 @@ class InsertWorker(QThread):
                 wb.move_sheet(ws, offset=target_idx - current_idx)
         else:
             ws = wb[sheet_name]
+            # pictures of the sheet that are to go (PictureView.index: their order in the file)
+            for index in sorted(set(p.get("remove_images") or ()), reverse=True):
+                if 0 <= index < len(ws._images):
+                    del ws._images[index]
+            if p.get("only_remove"):                # nothing to put in: the sheet without them
+                save_path = p["save_path"] or p["excel_path"]
+                self.status.emit(f"Saving {save_path}...")
+                wb.save(save_path)
+                return
 
         sheet_plan, buffers = self._plan_and_prepare(ws)
         col_letter = get_column_letter(sheet_plan.start_col)

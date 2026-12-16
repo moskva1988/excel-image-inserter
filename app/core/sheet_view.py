@@ -56,6 +56,7 @@ class PictureView:
     h: float | None
     to: tuple | None                        # (col, row, x_off, y_off) of the far corner
     image: Image.Image | None               # small copy for the screen
+    index: int = -1                         # which of the sheet's pictures it is, in the file's order
 
 
 @dataclass
@@ -268,12 +269,41 @@ def load_snapshot(path, sheet_name: str) -> SheetSnapshot:
 
         for rng in ws.merged_cells.ranges:
             snap.merges.append((rng.min_row, rng.min_col, rng.max_row, rng.max_col))
-        for img in getattr(ws, "_images", []):
+        for index, img in enumerate(getattr(ws, "_images", [])):
             view = _picture(img)
             if view is not None:
+                view.index = index
                 snap.pictures.append(view)
                 snap.max_row = max(snap.max_row, view.row)
                 snap.max_col = max(snap.max_col, view.col)
         return snap
+    finally:
+        workbook.close()
+
+
+def take_out_pictures(path, sheet_name: str, numbers, folder) -> dict:
+    """Save pictures of a sheet as files in ``folder``: {number: file}, the
+    numbers being PictureView.index. The workbook is not changed."""
+    import os
+    workbook = openpyxl.load_workbook(path)
+    try:
+        images = getattr(workbook[sheet_name], "_images", [])
+        os.makedirs(folder, exist_ok=True)
+        out = {}
+        for k in numbers:
+            if not (0 <= k < len(images)):
+                continue
+            data = images[k]._data()
+            ending = "." + (getattr(images[k], "format", None) or "png").lower().replace("jpeg", "jpg")
+            target = os.path.join(folder, f"{sheet_name} photo-{k + 1:02d}{ending}")
+            n = 2
+            while os.path.exists(target) and open(target, "rb").read() != data:
+                target = os.path.join(folder, f"{sheet_name} photo-{k + 1:02d} ({n}){ending}")
+                n += 1
+            if not os.path.exists(target):
+                with open(target, "wb") as fh:
+                    fh.write(data)
+            out[k] = target
+        return out
     finally:
         workbook.close()
