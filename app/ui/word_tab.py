@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
-
 import queue
+import shutil
+import tempfile
+from pathlib import Path
 
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
-    QButtonGroup, QFileDialog, QGridLayout, QHBoxLayout, QMessageBox, QSplitter,
-    QVBoxLayout, QWidget,
+    QButtonGroup, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
+    QSplitter, QVBoxLayout, QWidget,
 )
 
 from qfluentwidgets import (
@@ -21,15 +22,43 @@ from qfluentwidgets import (
 )
 
 from app.core import doc_convert, doc_render, imaging
-from app.core.doc_layout import CAPTIONS, plan_document
-from app.core.word_writer import WordWorker, document_bytes, read_page_setup
+from app.core.doc_layout import BLOCK_COLS, CAPTIONS, plan_document
+from app.core.word_writer import (
+    WordWorker, document_bytes, read_page_setup, take_out_pictures, weight_in_file,
+)
 from app.ui.groups_panel import GroupsPanel
-from app.ui.page_preview import PagePreview
+from app.ui.page_preview import PagePreview, weight_text
 from app.ui.widgets import make_card, settings_column
 
 SIZES_IN_FILE = [("Up to 1600 px", 1600), ("Up to 1200 px", 1200), ("Up to 2400 px", 2400),
                  ("Original size", None)]
 PREVIEW_PX = 700            # photos inside the preview document: light, the layout is the same
+
+
+class PhotoDialog(QDialog):
+    """One photo, large. A click or Esc closes it."""
+
+    def __init__(self, path: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(Path(path).name)
+        self.setModal(True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        label = QLabel()
+        label.setAlignment(Qt.AlignCenter)
+        room = parent.window().size() if parent is not None else None
+        side = max(480, int(min(room.width(), room.height()) * 0.85)) if room is not None else 900
+        try:
+            img, _info = imaging.open_image(path, max_side=side)
+            img = img.convert("RGB")
+            image = QImage(img.tobytes(), img.width, img.height, img.width * 3, QImage.Format_RGB888)
+            label.setPixmap(QPixmap.fromImage(image.copy()))
+        except Exception as e:
+            label.setText(f"This photo could not be opened: {e}")
+        lay.addWidget(label)
+
+    def mousePressEvent(self, _event):
+        self.accept()
 
 
 class ConvertWorker(QThread):
@@ -48,17 +77,63 @@ class ConvertWorker(QThread):
             self.done.emit("", str(e) or type(e).__name__)
 
 
+def build_and_draw(params: dict):
+    """The document for ``params`` and its drawn pages: (final params,
+    RenderedDoc, plan).
+
+    A photo set to fit its cell must not make the cell taller. How tall the
+    text and the padding in a cell are is known only roughly beforehand, so
+    the page is measured: where a cell came out taller than it was, the photo
+    in it is cut down by that much ("trim") and the document is built again.
+    The trims are in the final params, so the saved file is the same."""
+    for _attempt in range(3):
+        data, plan = document_bytes(params)
+        shown = doc_render.RenderedDoc.of(data, plan)
+        heights = shown.cell_heights()
+        wanted = {(pl["table"], pl["row"], pl["col"]): pl for pl in params.get("placements") or ()}
+        grown = {}
+        for item in plan.in_cells:
+            place = wanted.get(tuple(item["key"]))
+            if place is None or not item["limited"] or item["wrap"] != "inline" or not place.get("cell_h"):
+                continue
+            tall = heights.get(tuple(item["key"]), 0.0)
+            over = tall - float(place["cell_h"])
+            # the photo is what made it taller only if it reaches to the bottom of the cell
+            if over > 0.75 and tall - item["h"] - float(place.get("used") or 0.0) < 14.0:
+                grown[tuple(item["key"])] = over + 0.5
+        if not grown:
+            break
+        params = dict(params, placements=[
+            dict(pl, trim=float(pl.get("trim") or 0.0) + grown.get((pl["table"], pl["row"], pl["col"]), 0.0))
+            for pl in params["placements"]])
+    return params, shown, plan
+
+
+def _key(params: dict) -> str:
+    """What a drawing was made from: the settings, and the document as it is
+    on the disk now — saving into it, or undoing that, changes the file but
+    not its name."""
+    stamp = None
+    if params.get("doc_path"):
+        try:
+            info = os.stat(params["doc_path"])
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            pass
+    return repr((sorted((k, repr(v)) for k, v in params.items()), stamp))
+
+
 class DocRenderWorker(QThread):
     """Builds the document for the current settings and draws its pages, off
     the UI thread. Only the newest request matters."""
 
-    drawn = pyqtSignal(int, object)     # token, {"sizes", "images", "cells", "plan", "plan_page"}
+    drawn = pyqtSignal(int, object)     # token, what PagePreview.set_document needs
     failed = pyqtSignal(int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._jobs: queue.Queue = queue.Queue()
-        self._last = None               # (params key, RenderedDoc, plan): redraw sharper without rebuilding
+        self._last = None               # (params keys, RenderedDoc, plan, trims): redraw sharper without rebuilding
 
     def request(self, token: int, params: dict, dpi: float):
         self._jobs.put((token, params, dpi))
@@ -72,19 +147,57 @@ class DocRenderWorker(QThread):
                 return
             token, params, dpi = job
             try:
-                key = repr(sorted((k, repr(v)) for k, v in params.items()))
-                if self._last is None or self._last[0] != key:
-                    data, plan = document_bytes(dict(params, max_px=PREVIEW_PX))
-                    self._last = (key, doc_render.RenderedDoc(data, plan.inserted, plan.anchored), plan)
-                _key, shown, plan = self._last
+                # light photos for the drawing: how large they are stored changes nothing on the page
+                params = dict(params, max_px=PREVIEW_PX, photo_px={})
+                if self._last is None or _key(params) not in self._last[0]:
+                    final, shown, plan = build_and_draw(params)
+                    trims = {(pl["table"], pl["row"], pl["col"]): pl["trim"]
+                             for pl in final.get("placements") or () if pl.get("trim")}
+                    self._last = ({_key(params), _key(final)}, shown, plan, trims)
+                _keys, shown, plan, trims = self._last
                 images = [QImage.fromData(shown.page_png(i, dpi)) for i in range(shown.page_count)]
                 self.drawn.emit(token, {
                     "sizes": shown.pages, "images": images, "cells": shown.cells, "plan": plan,
                     "paragraphs": shown.paragraphs, "placed": shown.placed,
+                    "cell_photos": shown.cell_photos, "block_frames": shown.block_frames,
+                    "existing": shown.existing, "pictures": plan.pictures,
+                    "cell_heights": shown.cell_heights(), "trims": trims,
                     "plan_page": shown.page_count - plan.pages if plan.photos else shown.page_count,
                 })
             except Exception as e:
                 self.failed.emit(token, str(e) or type(e).__name__)
+
+    def stop(self):
+        self._jobs.put(None)
+        self.wait(5000)
+
+
+class WeightWorker(QThread):
+    """Finds out what each photo will weigh in the file, off the UI thread:
+    the photo has to be made as it goes into the document to know."""
+
+    weighed = pyqtSignal(str, int, int)     # photo, stored size in px (0: as it is), bytes
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._jobs: queue.Queue = queue.Queue()
+
+    def request(self, jobs):
+        """``jobs``: [(photo, px)]; what was asked before and not begun is dropped."""
+        self._jobs.put(list(jobs))
+
+    def run(self):
+        while True:
+            jobs = self._jobs.get()
+            if jobs is None:
+                return
+            for path, px in jobs:
+                if not self._jobs.empty():          # asked anew: that list is the one that counts
+                    break
+                try:
+                    self.weighed.emit(path, px, weight_in_file(path, px or None))
+                except Exception:
+                    self.weighed.emit(path, px, 0)
 
     def stop(self):
         self._jobs.put(None)
@@ -101,12 +214,49 @@ class WordTab(QWidget):
         self.settings = settings
         self._doc_setup: dict | None = None     # page of the existing document, if one is chosen
         self._info_cache: dict[str, tuple] = {}
-        self._placements: dict[tuple, str] = {}     # (table, row, col) of the document -> photo
-        self._under: dict[int, list[str]] = {}      # a paragraph of the document -> photos under it
+        # (table, row, col) of the document -> the photo in that cell:
+        # {"path", "size", "wrap", "width", "trim"} (see word_writer._size_in_cell)
+        self._placements: dict[tuple, dict] = {}
+        # a paragraph of the document -> the block of photos under it:
+        # {"paths", "cols", "width", "captions", "borders"} (see doc_layout.block_frame)
+        self._blocks: dict[int, dict] = {}
         self._paragraphs: list = []
         self._last_cell: tuple | None = None        # where a photo was put last (for Fill down)
         self._cells: list = []
-        self._cell_w: dict[tuple, float] = {}       # width of each cell on the drawn page
+        # the cells as the document has them before anything is put in: width,
+        # height and how much of the height its text takes, on the drawn page
+        self._cell_w: dict[tuple, float] = {}
+        self._cell_h: dict[tuple, float] = {}
+        self._cell_used: dict[tuple, float] = {}
+        # what the next photo or block starts with: what was chosen last
+        size = settings.value("word/cell_size", "cell")
+        wrap = settings.value("word/cell_wrap", "inline")
+        self._cell_defaults = {"size": size if size in ("cell", "width") else "cell",
+                               "wrap": wrap if wrap in ("inline", "front") else "inline"}
+        try:
+            cols = max(1, min(BLOCK_COLS, int(settings.value("word/block_cols", 2))))
+        except (TypeError, ValueError):
+            cols = 2
+        self._block_defaults = {"cols": cols,
+                                "captions": settings.value("word/block_captions", "true") != "false",
+                                "borders": settings.value("word/block_borders", "true") != "false"}
+        self._photo_px: dict[str, int] = {}         # photos stored at a size of their own (0: as they are)
+        self._captions: dict[str, str] = {}         # photos with a caption written by hand
+        self._rotate: dict[str, int] = {}           # photos turned: degrees clockwise
+        # pictures the document had before, by their number in it (see word_writer.body_pictures):
+        self._pictures: dict[int, dict] = {}        # what is known about each
+        self._deleted: set[int] = set()             # those to go from the document
+        self._taken: set[int] = set()               # those saved as files and put on the list instead
+        self._weights: dict[tuple, int] = {}        # (photo, stored size in px) -> bytes in the file
+        self._weigher = WeightWorker(self)
+        self._weigher.weighed.connect(self._on_weighed)
+        self._weigher.start()
+        self._weigh_timer = QTimer(self)
+        self._weigh_timer.setSingleShot(True)
+        self._weigh_timer.setInterval(350)
+        self._weigh_timer.timeout.connect(self._ask_weights)
+        self._undo: tuple | None = None             # (document, its copy from before the last save)
+        self._kept: str | None = None               # the copy being made for a save in progress
         self._token = 0
         self.worker = None
         self._live = doc_render.available()
@@ -192,20 +342,35 @@ class WordTab(QWidget):
         self.btn_fill_down.clicked.connect(self._fill_down)
         self.btn_fill_down.setEnabled(False)
         head.insertWidget(2, self.btn_fill_down)
+        self.btn_restore = PushButton(getattr(FluentIcon, "RETURN", FluentIcon.CANCEL), "Put back")
+        self.btn_restore.setToolTip("Put the pictures you deleted from the document back")
+        self.btn_restore.clicked.connect(self._restore_deleted)
+        self.btn_restore.hide()
+        head.insertWidget(2, self.btn_restore)
 
         self.page_preview = PagePreview(self.thumbs)
         self.page_preview.setToolTip(
-            "Drag photos from the list onto a table cell to put them there,\n"
-            "or onto a line of text: a table for them is made under it.\n"
-            "Drop a photo on another one to swap them.\n"
-            "Right-click a photo you have placed to take it out.")
+            "Drag photos from the list onto a table cell, onto a line of text\n"
+            "(a block of photos is made under it) or into a block.\n"
+            "Click a placed photo: its settings appear beside it, the cross takes it out,\n"
+            "the corners change its size. Double-click to look at it large.")
         self.page_preview.photos_swapped.connect(self.library.swap)
         self.page_preview.photos_dropped.connect(self._on_photos_dropped)
         self.page_preview.cell_photo_moved.connect(self._on_cell_photo_moved)
         self.page_preview.cell_photo_removed.connect(self._on_cell_photo_removed)
-        self.page_preview.photos_dropped_under.connect(self._on_photos_dropped_under)
-        self.page_preview.under_photo_removed.connect(self._on_under_photo_removed)
-        self.page_preview.under_photos_swapped.connect(self._on_under_photos_swapped)
+        self.page_preview.cell_photo_changed.connect(self._on_cell_photo_changed)
+        self.page_preview.block_drop.connect(self._on_block_drop)
+        self.page_preview.block_photo_removed.connect(self._on_block_photo_removed)
+        self.page_preview.block_changed.connect(self._on_block_changed)
+        self.page_preview.block_removed.connect(self._on_block_removed)
+        self.page_preview.photo_opened.connect(self._open_photo)
+        self.page_preview.photo_px_changed.connect(self._on_photo_px_changed)
+        self.page_preview.caption_changed.connect(self._on_caption_changed)
+        self.page_preview.block_photo_changed.connect(self._on_block_photo_changed)
+        self.page_preview.photos_turned.connect(self._on_photos_turned)
+        self.page_preview.existing_removed.connect(self._on_existing_removed)
+        self.page_preview.existing_taken.connect(self._on_existing_taken)
+        self.page_preview.existing_edit.connect(self._on_existing_edit)
         self.page_preview.scale_changed.connect(self._draw_timer.start)
         self.btn_zoom_out.clicked.connect(lambda: self.page_preview.step_zoom(-1))
         self.btn_zoom_in.clicked.connect(lambda: self.page_preview.step_zoom(1))
@@ -244,6 +409,11 @@ class WordTab(QWidget):
         self.btn_convert.clicked.connect(self._convert_old_document)
         self.btn_convert.hide()
         lay.addWidget(self.btn_convert)
+        self.btn_undo = PushButton(getattr(FluentIcon, "RETURN", FluentIcon.CANCEL), "Undo the last save")
+        self.btn_undo.setToolTip("Puts the document back as it was before the photos were added to it")
+        self.btn_undo.clicked.connect(self._undo_last_save)
+        self.btn_undo.hide()
+        lay.addWidget(self.btn_undo)
         self.rb_new.toggled.connect(self._on_file_mode_changed)
         self.le_file.editingFinished.connect(self._on_file_mode_changed)
         parent.addWidget(card)
@@ -280,7 +450,7 @@ class WordTab(QWidget):
         parent.addWidget(card)
 
     def _build_layout_card(self, parent):
-        card, lay = make_card("Photos on a page")
+        card, lay = make_card("New pages")
         g = QGridLayout()
         g.setContentsMargins(0, 0, 0, 0)
         g.setHorizontalSpacing(8)
@@ -303,22 +473,21 @@ class WordTab(QWidget):
         self.combo_size = ComboBox()
         for label, px in SIZES_IN_FILE:
             self.combo_size.addItem(label, userData=px)
-        self.combo_size.setToolTip("How large the photos are stored in the document; "
-                                   "smaller keeps the file light")
+        self.combo_size.setToolTip("How large the photos are stored in the document; smaller keeps "
+                                   "the file light.\nA photo selected on the page can have a size of its own.")
         g.addWidget(self.combo_size, 2, 1, 1, 3)
+        self.combo_size.currentIndexChanged.connect(self._on_settings_changed)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
         lay.addLayout(g)
-        self.cb_grid = CheckBox("Lay out the photos not placed in the document on new pages")
-        self.cb_grid.setChecked(True)
+        self.lbl_weight = CaptionLabel("")
+        self.lbl_weight.setToolTip("What the photos add to the size of the document")
+        lay.addWidget(self.lbl_weight)
+        self.cb_grid = CheckBox("Also put the photos I have not placed on new pages at the end")
+        self.cb_grid.setToolTip("Off: only the photos you drag onto the document go into it")
+        self.cb_grid.setChecked(False)
         self.cb_grid.toggled.connect(self._on_settings_changed)
         lay.addWidget(self.cb_grid)
-        self.cb_borders = CheckBox("Lines around the cells of tables made for photos")
-        self.cb_borders.setToolTip("When photos are dropped onto a line of text, a table is made "
-                                   "under it: with this on, its cells are outlined")
-        self.cb_borders.setChecked(True)
-        self.cb_borders.toggled.connect(self._on_settings_changed)
-        lay.addWidget(self.cb_borders)
         self.spin_cols.valueChanged.connect(self._on_settings_changed)
         self.spin_rows.valueChanged.connect(self._on_settings_changed)
         self.combo_fit.currentIndexChanged.connect(self._on_settings_changed)
@@ -356,17 +525,24 @@ class WordTab(QWidget):
     # ── The file ──────────────────────────────────────────────────────────
     def _on_file_mode_changed(self, *_):
         existing = self.rb_open.isChecked()
+        # a document of one's own gets only what is dragged onto it; a new one
+        # is made of the pages of photos and nothing else
+        self.cb_grid.setVisible(existing)
         self.btn_browse.setText("Browse..." if existing else "Save as...")
         self.btn_create.setText("Add to Document" if existing else "Create Document")
         source = (existing, self.le_file.text().strip())
         if source != getattr(self, "_source", None):    # another document: its cells are others
             self._source = source
             self._placements.clear()
-            self._under.clear()
+            self._blocks.clear()
             self._cell_w.clear()
+            self._cell_h.clear()
+            self._cell_used.clear()
             self._cells = []
             self._paragraphs = []
             self._last_cell = None
+            self._pictures, self._deleted, self._taken = {}, set(), set()
+            self._forget_undo()
         self._doc_setup = None
         note = ""
         path = self.le_file.text().strip()
@@ -374,8 +550,9 @@ class WordTab(QWidget):
         if existing and path:
             try:
                 self._doc_setup = read_page_setup(path)
-                note = ("Drag photos from the list onto the cells of its tables or onto a line "
-                        "of text. The rest go on new pages at the end. The file is saved back.")
+                note = ("Nothing goes into the document until you drag it there: drop photos "
+                        "from the list onto a cell of its tables or onto a line of text, then "
+                        "click a photo on the page to change it. The file is saved back.")
             except doc_convert.NotADocx as e:
                 note = str(e)
                 if e.kind in ("doc", "rtf"):
@@ -391,7 +568,7 @@ class WordTab(QWidget):
             except Exception as e:
                 note = f"This document could not be read: {e}"
         elif existing:
-            note = "Choose a .docx file: the photos are added on new pages at its end."
+            note = "Choose a .docx file, then drag photos from the list onto its pages."
         self.btn_convert.setVisible(can_convert)
         self.lbl_file_note.setText(note)
         self.lbl_file_note.setVisible(bool(note))
@@ -417,6 +594,49 @@ class WordTab(QWidget):
         self.le_file.setText(new_path)
         self._on_file_mode_changed()
 
+    # ── Undoing a save ────────────────────────────────────────────────────
+    def _keep_copy(self, path) -> str | None:
+        """A copy of the document as it is now, to go back to."""
+        try:
+            folder = tempfile.mkdtemp(prefix="image-manager-undo-")
+            copy = os.path.join(folder, Path(path).name)
+            shutil.copy2(path, copy)
+            return copy
+        except OSError:
+            return None
+
+    def _drop_copy(self, copy):
+        if copy:
+            shutil.rmtree(os.path.dirname(copy), ignore_errors=True)
+
+    def _forget_undo(self):
+        if self._undo is not None:
+            self._drop_copy(self._undo[1])
+        self._undo = None
+        if hasattr(self, "btn_undo"):
+            self.btn_undo.hide()
+
+    def _undo_last_save(self):
+        if self._undo is None:
+            return
+        path, copy = self._undo
+        partial = f"{path}.restoring"
+        try:
+            shutil.copy2(copy, partial)
+            os.replace(partial, path)
+        except OSError as e:
+            if os.path.exists(partial):
+                os.remove(partial)
+            QMessageBox.warning(self, "Not undone", f"The document could not be put back: {e}\n\n"
+                                "If it is open in Word, close it and try again.")
+            return
+        self._forget_undo()
+        self._source = None                         # read the document afresh
+        self._on_file_mode_changed()
+        self.lbl_status.setText("The document is as it was before the last save.")
+        InfoBar.success("Undone", "The document is as it was before the photos were added.",
+                        duration=4000, position=InfoBarPosition.BOTTOM, parent=self.window())
+
     def _browse_file(self):
         start = self.settings.value("word/last_dir", "") or ""
         if self.rb_open.isChecked():
@@ -432,6 +652,11 @@ class WordTab(QWidget):
             self._on_file_mode_changed()
 
     # ── Settings → plan ───────────────────────────────────────────────────
+    def _size_of(self, path) -> tuple:
+        """Pixel size of a photo as it stands in the document: turned if asked."""
+        w, h = self._info(path)[:2]
+        return (h, w) if self._rotate.get(path, 0) in (90, 270) else (w, h)
+
     def _info(self, path) -> tuple:
         """(width, height, date taken) of a photo, read once per file version."""
         try:
@@ -447,7 +672,7 @@ class WordTab(QWidget):
     def _grid_groups(self) -> list[dict]:
         """The photos for the new pages: the list without those placed in the
         document itself."""
-        if not self.cb_grid.isChecked():
+        if self.rb_open.isChecked() and not self.cb_grid.isChecked():
             return [{"title": "", "images": []}]
         placed = self._placed_paths()
         return [{"title": g["title"], "images": [p for p in g["images"] if p not in placed]}
@@ -455,16 +680,19 @@ class WordTab(QWidget):
 
     def _placed_paths(self) -> set:
         """Photos that have a place in the document: in a cell or under a paragraph."""
-        return set(self._placements.values()) | {p for paths in self._under.values() for p in paths}
+        return {photo["path"] for photo in self._placements.values()} | \
+            {path for block in self._blocks.values() for path in block["paths"]}
 
     def _take_out(self, path):
         """A photo is in one place only: clear it from wherever it is."""
-        for key in [k for k, v in self._placements.items() if v == path]:
+        for key in [k for k, photo in self._placements.items() if photo["path"] == path]:
             del self._placements[key]
-        for para in list(self._under):
-            self._under[para] = [p for p in self._under[para] if p != path]
-            if not self._under[para]:
-                del self._under[para]
+        for para in list(self._blocks):
+            block = self._blocks[para]
+            block["paths"] = [p for p in block["paths"] if p != path]
+            (block.get("own") or {}).pop(path, None)        # what was its own stays with that place
+            if not block["paths"]:
+                del self._blocks[para]
 
     def params(self) -> dict:
         existing = self.rb_open.isChecked() and self._doc_setup is not None
@@ -481,13 +709,25 @@ class WordTab(QWidget):
             "use_groups": self.library.use_groups,
             "groups": self._grid_groups(),
             "max_px": self.combo_size.currentData(),
+            "photo_px": dict(self._photo_px),
+            "own_captions": dict(self._captions),
+            "rotate": dict(self._rotate),
+            "remove_pictures": sorted(self._deleted | self._taken) if existing else [],
             "doc_path": self.le_file.text().strip() if existing else None,
-            "placements": [{"table": t, "row": r, "col": c, "path": path,
-                            "cell_w": self._cell_w.get((t, r, c))}
-                           for (t, r, c), path in sorted(self._placements.items())],
-            "after": [{"para": para, "paths": list(paths)}
-                      for para, paths in sorted(self._under.items()) if paths] if existing else [],
-            "table_borders": self.cb_borders.isChecked(),
+            "placements": [{"table": key[0], "row": key[1], "col": key[2], "path": photo["path"],
+                            "size": photo["size"], "wrap": photo["wrap"], "width": photo.get("width"),
+                            "height": photo.get("height"), "ratio": photo.get("ratio", True),
+                            "align": photo.get("align", "center"),
+                            "trim": photo.get("trim", 0.0), "cell_w": self._cell_w.get(key),
+                            "cell_h": self._cell_h.get(key), "used": self._cell_used.get(key, 0.0)}
+                           for key, photo in sorted(self._placements.items())],
+            "after": [{"para": para, "paths": list(block["paths"]), "cols": block["cols"],
+                       "width": block.get("width"), "height": block.get("height"),
+                       "ratio": block.get("ratio", True), "captions": block["captions"],
+                       "borders": block["borders"], "align": block.get("align", "center"),
+                       "own": {path: dict(own) for path, own in (block.get("own") or {}).items()
+                               if own and path in block["paths"]}}
+                      for para, block in sorted(self._blocks.items()) if block["paths"]] if existing else [],
         }
         p["first_number"] = sum(len(block["paths"]) for block in p["after"]) + 1
         if self._doc_setup:
@@ -496,27 +736,89 @@ class WordTab(QWidget):
 
     def _on_library_changed(self):
         known = set(self.library.paths())       # photos taken off the list leave their places
-        self._placements = {k: v for k, v in self._placements.items() if v in known}
-        self._under = {para: kept for para, paths in self._under.items()
-                       if (kept := [p for p in paths if p in known])}
+        self._photo_px = {path: px for path, px in self._photo_px.items() if path in known}
+        self._captions = {path: text for path, text in self._captions.items() if path in known}
+        self._rotate = {path: turn for path, turn in self._rotate.items() if path in known}
+        self._placements = {k: photo for k, photo in self._placements.items() if photo["path"] in known}
+        for para in list(self._blocks):
+            self._blocks[para]["paths"] = [p for p in self._blocks[para]["paths"] if p in known]
+            if not self._blocks[para]["paths"]:
+                del self._blocks[para]
         self._on_settings_changed()
 
     def _on_settings_changed(self, *_):
         if not hasattr(self, "page_preview") or not hasattr(self, "combo_caption"):
             return
         p = self.params()
-        plan = plan_document(p, lambda path: self._info(path)[:2], lambda path: self._info(path)[2])
+        plan = plan_document(p, self._size_of, lambda path: self._info(path)[2])
         self._plan = plan
         if self._live:
             self._draw_timer.start()            # the real pages follow in a moment
         else:
             self.page_preview.set_plan(plan, "New page" if p["doc_path"] else "Page")
         self._update_info(plan, None)
+        self._show_weights()
+        self._weigh_timer.start()
+
+    # ── What the photos weigh in the file ─────────────────────────────────
+    def _px_of(self, path) -> int:
+        """How large a photo is stored: its own size, else the one chosen for all (0: as it is)."""
+        own = self._photo_px.get(path)
+        return int(self.combo_size.currentData() or 0) if own is None else int(own)
+
+    def _photos_in_document(self) -> list[str]:
+        plan = getattr(self, "_plan", None)
+        return sorted(self._placed_paths()) + [box.path for box in (plan.photos if plan else ())]
+
+    def _ask_weights(self):
+        jobs = [(path, self._px_of(path)) for path in self._photos_in_document()]
+        chosen = self.page_preview.selected()       # the one being looked at comes first
+        first = chosen.get("path") if chosen and chosen["kind"] == "block" else \
+            self._placements.get(chosen["key"], {}).get("path") if chosen else None
+        jobs.sort(key=lambda job: job[0] != first)
+        self._weigher.request([job for job in jobs if job not in self._weights])
+
+    def _on_weighed(self, path, px, size):
+        self._weights[(path, px)] = size
+        self._show_weights()
+
+    def _show_weights(self):
+        photos = self._photos_in_document()
+        sizes = [self._weights.get((path, self._px_of(path))) for path in photos]
+        if not photos:
+            self.lbl_weight.setText("")
+        elif any(size is None for size in sizes):
+            done = sum(size is not None for size in sizes)
+            self.lbl_weight.setText(f"Photos in the file: counting... ({done} of {len(photos)})")
+        else:
+            self.lbl_weight.setText(f"Photos in the file: ≈ {weight_text(sum(sizes))} "
+                                    f"({len(photos)} photo{'s' if len(photos) != 1 else ''})")
+        self.page_preview.set_file_info({
+            path: {"px": self._px_of(path), "weight": size, "caption": self._captions.get(path, "")}
+            for path, size in zip(photos, sizes)})
+
+    def _on_caption_changed(self, path, text):
+        """Words written for one photo; none: the automatic caption again."""
+        if text.strip():
+            self._captions[path] = text.strip()
+        else:
+            self._captions.pop(path, None)
+        self._on_settings_changed()
+
+    def _on_photo_px_changed(self, paths, px):
+        """A stored size of their own for some photos (see the bar beside a photo)."""
+        for path in paths:
+            self._photo_px[path] = int(px)
+        self._show_weights()
+        self._ask_weights()
 
     def _update_info(self, plan, pages):
         n, in_cells = len(plan.photos), len(self._placements)
-        under = sum(len(paths) for paths in self._under.values())
-        if not n and not in_cells and not under:
+        under = sum(len(block["paths"]) for block in self._blocks.values())
+        gone = len(self._deleted)
+        self.btn_restore.setVisible(bool(gone))
+        self.btn_restore.setText(f"Put back {gone} deleted")
+        if not n and not in_cells and not under and not gone:
             text = ("Drag photos from the list onto a table cell or a line of text"
                     if self._cells or self._paragraphs else "Add photos on the Photos tab")
         else:
@@ -527,6 +829,8 @@ class WordTab(QWidget):
                 parts.append(f"{under} under text")
             if n:
                 parts.append(f"{n} on {plan.pages} new page{'s' if plan.pages != 1 else ''}")
+            if gone:
+                parts.append(f"{gone} deleted")
             if pages is not None:
                 parts.append(f"{pages} page{'s' if pages != 1 else ''} in all")
             text = " · ".join(parts)
@@ -540,6 +844,7 @@ class WordTab(QWidget):
         if self._renderer is None:
             return
         self._token += 1
+        self.page_preview.set_busy(True)
         self._renderer.request(self._token, self.params(), self.page_preview.wanted_dpi())
 
     def _on_drawn(self, token, result):
@@ -548,13 +853,31 @@ class WordTab(QWidget):
         self._cells = result["cells"]
         for cell in self._cells:
             self._cell_w.setdefault(cell.key, cell.rect[2])
+            self._cell_used.setdefault(cell.key, cell.used)
+        for key, height in result["cell_heights"].items():
+            self._cell_h.setdefault(key, height)
+        for key, trim in result["trims"].items():           # what the page took off a photo to fit its cell
+            if key in self._placements:
+                self._placements[key]["trim"] = trim
         self._paragraphs = result["paragraphs"]
         images = [QPixmap.fromImage(image) for image in result["images"]]
-        under = [(photo.page, photo.rect, self._under[photo.para][photo.order])
-                 for photo in result["placed"]
-                 if photo.order < len(self._under.get(photo.para, ()))]
-        self.page_preview.set_document(result["sizes"], images, result["cells"], self._placements,
-                                       result["plan"], result["plan_page"], self._paragraphs, under)
+        cell_photos = {}
+        for key, photo in self._placements.items():
+            page, rect = result["cell_photos"].get(key, (None, None))
+            cell_photos[key] = {"path": photo["path"], "page": page, "rect": rect, "size": photo["size"],
+                                "wrap": photo["wrap"], "ratio": photo.get("ratio", True),
+                                "align": photo.get("align", "center")}
+        blocks = {}
+        for para, block in self._blocks.items():
+            photos = [(photo.page, photo.rect, block["paths"][photo.order])
+                      for photo in result["placed"]
+                      if photo.para == para and photo.order < len(block["paths"])]
+            blocks[para] = dict(block, frames=result["block_frames"].get(para, []), photos=photos)
+        self._pictures = {info["k"]: info for info in result["pictures"]}
+        existing = {k: dict(self._pictures[k], page=page, rect=rect)
+                    for k, (page, rect) in result["existing"].items() if k in self._pictures}
+        self.page_preview.set_document(result["sizes"], images, result["cells"], result["plan"],
+                                       result["plan_page"], self._paragraphs, cell_photos, blocks, existing)
         self._update_info(result["plan"], len(images))
 
     def _on_draw_failed(self, token, message):
@@ -563,9 +886,72 @@ class WordTab(QWidget):
         self.page_preview.set_plan(getattr(self, "_plan", None), "Page")
         self.lbl_preview_info.setText(f"The document could not be drawn: {message}")
 
+    # ── The pictures the document had before ──────────────────────────────
+    def _on_existing_removed(self, numbers):
+        self._deleted.update(numbers)
+        self._on_settings_changed()
+
+    def _restore_deleted(self):
+        self._deleted.clear()
+        self._on_settings_changed()
+
+    def _take_files(self, numbers) -> dict:
+        """Save those pictures as files beside the document: {number: file}."""
+        path = Path(self.le_file.text().strip())
+        try:
+            return take_out_pictures(str(path), numbers, str(path.with_name(f"{path.stem} - photos")))
+        except Exception as e:
+            QMessageBox.warning(self, "Not taken out", f"The pictures could not be saved as files: {e}")
+            return {}
+
+    def _on_existing_taken(self, numbers):
+        """Out of the document and onto the list, to be placed anew."""
+        files = self._take_files(numbers)
+        if not files:
+            return self._on_settings_changed()
+        self._taken.update(files)
+        self.library.add(list(files.values()))
+        self._on_settings_changed()
+        self.lbl_status.setText(f"Saved to the folder “{Path(next(iter(files.values()))).parent.name}” "
+                                "and put on the list.")
+
+    def _on_existing_edit(self, numbers):
+        """Make pictures of the document photos of ours where they stand: a
+        table of photos becomes a block under the line above it, a picture in
+        a cell a photo in that cell. They can then be changed like any."""
+        infos = [self._pictures[k] for k in sorted(numbers) if k in self._pictures]
+        files = self._take_files([info["k"] for info in infos])
+        infos = [info for info in infos if info["k"] in files]
+        if not infos:
+            return self._on_settings_changed()
+        self._taken.update(files)
+        self.library.add(list(files.values()))
+        first = infos[0]
+        if first["group"] is None and first["cell"] is not None and self._cell_is_free(tuple(first["cell"])):
+            key = tuple(first["cell"])
+            self._placements[key] = dict(self._new_photo(files[first["k"]]), size="custom", width=first["w"])
+            self._last_cell = key
+            self.page_preview.select_cell(key)
+        elif first["under"] is not None:
+            para = first["under"]
+            self._on_block_drop([files[info["k"]] for info in infos], para, -1)
+            block = self._blocks[para]
+            if len(block["paths"]) == len(infos):               # a block made just now: as the table was
+                block.update(cols=max(1, min(BLOCK_COLS, int(first["cols"]))), width=first["w"],
+                             captions=bool(first["captions"]) if first["group"] is not None else block["captions"])
+            self.page_preview.select_block(para, files[first["k"]])
+        self._on_settings_changed()
+
+    def _open_photo(self, path):
+        PhotoDialog(path, self).exec_()
+
     # ── Photos in the cells of the document ───────────────────────────────
     def _cell_is_free(self, key) -> bool:
         return key not in self._placements
+
+    def _new_photo(self, path) -> dict:
+        return {"path": path, "size": self._cell_defaults["size"], "wrap": self._cell_defaults["wrap"],
+                "width": None, "height": None, "ratio": True, "align": "center", "trim": 0.0}
 
     def _on_photos_dropped(self, paths, key):
         """The first photo goes into the cell it was dropped on, the next ones
@@ -576,38 +962,48 @@ class WordTab(QWidget):
             self._take_out(path)
         targets = [key] + [k for k in column if k != key and self._cell_is_free(k)]
         for path, target in zip(paths, targets):
-            self._placements[target] = path
+            self._placements[target] = self._new_photo(path)
             self._last_cell = target
         self._on_settings_changed()
 
     def _on_cell_photo_moved(self, source, target):
         if source not in self._placements:
             return
-        moved = self._placements.pop(source)
+        moved = dict(self._placements.pop(source), trim=0.0)
         swapped = self._placements.get(target)
         self._placements[target] = moved
         if swapped is not None:
-            self._placements[source] = swapped      # the two photos change places
+            self._placements[source] = dict(swapped, trim=0.0)      # the two photos change places
         self._last_cell = target
         self._on_settings_changed()
 
-    def _on_photos_dropped_under(self, paths, para):
-        """Photos dropped onto a line of text: they join those already under it."""
-        for path in paths:
-            self._take_out(path)
-        self._under.setdefault(para, []).extend(paths)
+    def _on_cell_photo_changed(self, key, change):
+        """Size or wrapping of a photo in a cell, from the bar or a pulled corner."""
+        photo = self._placements.get(key)
+        if photo is None:
+            return
+        if change.get("size") == "custom" and not change.get("width") and not photo.get("width"):
+            located = self.page_preview._cell_photos.get(key, {}).get("rect")
+            change = dict(change, width=located[2] if located else 120.0)   # start from the size it has
+        if change.get("ratio") is False:                    # its sides are set apart from now on
+            change = dict(change, size="custom")
+        elif change.get("ratio") or change.get("size") in ("cell", "width") or \
+                ("width" in change and "height" not in change):
+            change = dict(change, height=None, ratio=True)  # its own shape again
+        if change.get("ratio") and photo["size"] == "custom" and photo.get("height") and "width" not in change:
+            # back to its own shape at the size it has, not at the old width
+            located = self.page_preview._cell_photos.get(key, {}).get("rect")
+            w, h = self._size_of(photo["path"])
+            if located:
+                change = dict(change, width=min(located[2], located[3] * w / max(1, h)))
+        photo.update(change)
+        photo["trim"] = 0.0
+        if photo["size"] in ("cell", "width"):
+            self._cell_defaults["size"] = photo["size"]
+            self.settings.setValue("word/cell_size", photo["size"])
+        self._cell_defaults["wrap"] = photo["wrap"]
+        self.settings.setValue("word/cell_wrap", photo["wrap"])
         self._on_settings_changed()
-
-    def _on_under_photo_removed(self, path):
-        self._take_out(path)
-        self._on_settings_changed()
-
-    def _on_under_photos_swapped(self, a, b):
-        spots = {path: (para, i) for para, paths in self._under.items() for i, path in enumerate(paths)}
-        if a in spots and b in spots:
-            (pa, ia), (pb, ib) = spots[a], spots[b]
-            self._under[pa][ia], self._under[pb][ib] = b, a
-            self._on_settings_changed()
 
     def _on_cell_photo_removed(self, key):
         self._placements.pop(key, None)
@@ -615,11 +1011,92 @@ class WordTab(QWidget):
             self._last_cell = None
         self._on_settings_changed()
 
+    def _on_block_drop(self, paths, para, position):
+        """Photos dropped onto a line of text or into the block under it: they
+        take the given position among its photos (-1: after the last)."""
+        present = self._blocks.get(para, {}).get("paths", [])
+        if position >= 0:                       # those moved from earlier in the same block
+            position -= sum(1 for path in paths if path in present[:position])
+        for path in paths:
+            self._take_out(path)
+        block = self._blocks.setdefault(para, dict(self._block_defaults, paths=[], width=None,
+                                                   height=None, ratio=True, align="center", own={}))
+        if position < 0 or position > len(block["paths"]):
+            position = len(block["paths"])
+        block["paths"][position:position] = list(paths)
+        self._on_settings_changed()
+
+    def _on_block_photo_removed(self, path):
+        self._take_out(path)
+        self._on_settings_changed()
+
+    def _on_block_changed(self, para, change):
+        """Columns, photo width, captions or lines of one block."""
+        block = self._blocks.get(para)
+        if block is None:
+            return
+        own = block.setdefault("own", {})
+        if "cols" in change and change["cols"] != block["cols"]:
+            # another number in a row: the photos fill it again, in their own shape
+            change = dict(change, width=None, height=None, ratio=True)
+        elif change.get("ratio") or ("width" in change and "height" not in change):
+            change = dict(change, height=None, ratio=True)
+        for name in ("width", "height", "ratio", "align"):  # for all of them: none keeps its own
+            if name in change:
+                for single in own.values():
+                    single.pop(name, None)
+        block.update(change)
+        for name in ("cols", "captions", "borders"):
+            self._block_defaults[name] = block[name]
+        self.settings.setValue("word/block_cols", block["cols"])
+        self.settings.setValue("word/block_captions", "true" if block["captions"] else "false")
+        self.settings.setValue("word/block_borders", "true" if block["borders"] else "false")
+        self._on_settings_changed()
+
+    def _on_block_photo_changed(self, para, path, change):
+        """Size, shape or alignment of one photo of a block: it then differs
+        from the others (see "All photos" on the bar)."""
+        block = self._blocks.get(para)
+        if block is None or path not in block["paths"]:
+            return
+        own = block.setdefault("own", {}).setdefault(path, {})
+        if change.get("ratio") or ("width" in change and "height" not in change and "ratio" not in change):
+            change = dict(change, height=None, ratio=True)      # its own shape
+            if "width" not in change:
+                shown = next((rect for _pg, rect, p in self.page_preview._blocks.get(para, {}).get("photos", ())
+                              if p == path), None)
+                w, h = self._size_of(path)
+                if shown:
+                    change["width"] = min(shown[2], shown[3] * w / max(1, h))
+        own.update(change)
+        self._on_settings_changed()
+
+    def _on_photos_turned(self, paths, degrees):
+        """A quarter turn, for these photos wherever they stand in the document."""
+        for path in paths:
+            turn = (self._rotate.get(path, 0) + int(degrees)) % 360
+            if turn:
+                self._rotate[path] = turn
+            else:
+                self._rotate.pop(path, None)
+            for photo in self._placements.values():         # a turned photo has another shape:
+                if photo["path"] == path:                   # a height given to it no longer fits
+                    photo.update(height=None, ratio=True, trim=0.0)
+            for block in self._blocks.values():
+                single = (block.get("own") or {}).get(path)
+                if single:
+                    single.update(height=None, ratio=True)
+        self._on_settings_changed()
+
+    def _on_block_removed(self, para):
+        self._blocks.pop(para, None)
+        self._on_settings_changed()
+
     def _next_photos(self) -> list[str]:
         """Photos of the list not yet in a cell, starting after the last placed one."""
         paths = self.library.paths()
         placed = self._placed_paths()
-        last = self._placements.get(self._last_cell) if self._last_cell else None
+        last = self._placements.get(self._last_cell, {}).get("path") if self._last_cell else None
         start = paths.index(last) + 1 if last in paths else 0
         return [p for p in paths[start:] + paths[:start] if p not in placed]
 
@@ -633,7 +1110,7 @@ class WordTab(QWidget):
 
     def _fill_down(self):
         for path, target in zip(self._next_photos(), self._free_below()):
-            self._placements[target] = path
+            self._placements[target] = self._new_photo(path)
             self._last_cell = target
         self._on_settings_changed()
 
@@ -654,10 +1131,12 @@ class WordTab(QWidget):
         if existing and self._doc_setup is None:
             QMessageBox.warning(self, "Error", "Choose an existing .docx document.")
             return
-        if not self.library.count():
+        changes = bool(self._deleted or self._taken)       # deleting alone is work to save too
+        if not self.library.count() and not changes:
             QMessageBox.warning(self, "Error", "No images to insert. Add them on the Photos tab.")
             return
-        if not self._placements and not self._under and not any(g["images"] for g in self._grid_groups()):
+        if not changes and not self._placements and not self._blocks \
+                and not any(g["images"] for g in self._grid_groups()):
             QMessageBox.warning(self, "Error", "Nothing to add yet: drag photos onto the cells or the "
                                 "text of the document, or turn the new pages on.")
             return
@@ -671,7 +1150,8 @@ class WordTab(QWidget):
         params = self.params()
         params.update(doc_path=path if existing else None, save_path=path)
         self._count = len(self._placements) + sum(len(g["images"]) for g in params["groups"]) \
-            + sum(len(paths) for paths in self._under.values())
+            + sum(len(block["paths"]) for block in self._blocks.values())
+        self._kept = self._keep_copy(path) if existing else None
         self.btn_create.setEnabled(False)
         self.progress.setValue(0)
         self.worker = WordWorker(params)
@@ -682,7 +1162,9 @@ class WordTab(QWidget):
 
     def _on_finished(self, error):
         self.btn_create.setEnabled(True)
+        kept, self._kept = self._kept, None
         if error:
+            self._drop_copy(kept)
             self.lbl_status.setText(f"Error: {error}")
             QMessageBox.critical(
                 self, "Error", f"{error}\n\nIf the document is open in Word, close it and try again.")
@@ -692,21 +1174,32 @@ class WordTab(QWidget):
         self.photos_done.emit(self._count)
         if self.rb_open.isChecked():        # the photos are in the file now: start from it afresh
             self._placements.clear()
-            self._under.clear()
+            self._blocks.clear()
+            self._cell_w.clear()
+            self._cell_h.clear()
+            self._cell_used.clear()
             self._last_cell = None
+            self._pictures, self._deleted, self._taken = {}, set(), set()
             self._on_file_mode_changed()
-        InfoBar.success("Done", "The photos are in the document.", duration=4000,
+            self._forget_undo()
+            if kept:
+                self._undo = (self.le_file.text().strip(), kept)
+                self.btn_undo.show()
+        InfoBar.success("Done", "The document is saved.", duration=4000,
                         position=InfoBarPosition.BOTTOM, parent=self.window())
 
     # ── Theme / shutdown ──────────────────────────────────────────────────
     def refresh_theme(self):
-        self.page_preview.viewport().update()
+        self.page_preview.refresh_theme()
 
     def shutdown(self):
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(10000)
         if self._renderer is not None:
             self._renderer.stop()
+        self._weigher.stop()
         converter = getattr(self, "_converter", None)
         if converter is not None and converter.isRunning():
             converter.wait(60000)
+        self._drop_copy(self._kept)
+        self._forget_undo()

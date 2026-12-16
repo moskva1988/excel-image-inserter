@@ -43,8 +43,11 @@ one for all of them.
 ## Insert into Excel
 
 - The preview shows **the real sheet to scale**: its column widths, row
-  heights and what is already in the cells.
+  heights and what is already in the cells. The sheet is white in the dark
+  theme too, as it is in Excel.
 - Drag photos on the preview to move them and to change their order.
+- Point at a picture the sheet already has: the buttons in its corner delete
+  it or take it out as a file onto the list.
 - Number of columns, the starting cell, the photo size, gaps.
 - Optional groups of photos, with a heading for each group and a table of
   contents.
@@ -55,17 +58,36 @@ one for all of them.
 
 - The preview shows **the pages of the real document**, with the photos in
   place, before the file is saved.
-- **Drop a photo on a table cell** and it goes into that cell.
-- **Drop photos on a line of text** and a table for them is made under that
-  line, with as many cells as there are photos.
-- Photos not placed by hand are laid out on new pages at the end.
-- Captions, numbering through the whole document, photo size, columns,
-  lines around the cells.
-- Drag a photo onto another to exchange them; a right click takes a photo out.
+- **Drop a photo on a table cell** and it goes into that cell. Click it to
+  choose how: *Fit cell* (the cell stays as it is), *Fit width* (the row
+  grows) or a size of your own; *In line with text*, or *In front of text*,
+  where the photo lies over the cell and nothing moves.
+- **Drop photos on a line of text** and a block of photos is made under it,
+  with as many cells as there are photos. Each block has its own columns
+  (1 to 4), captions and lines.
+- A placed photo is a thing on the page: a cross in its corner takes it out,
+  the squares at its corners change its size, a double click shows it large.
+  Drag it to another place — a line shows the spot it will take.
+- Beside a selected photo stand **its size on the page in centimetres**, to
+  type in, and **its weight in the file**, with the stored size to choose
+  (800 to 2400 px, or the original). The weight of all photos in the
+  document is shown as well. With *Fix ratio* off, width and height are set
+  apart: the photo is cut at the edges to that shape, never stretched.
+- The caption of a photo in a block can be written by hand.
+- Every photo by itself: its own size, a quarter turn to the left or right,
+  and its place across the cell (left, centre, right). With *All photos* on,
+  the change goes to every photo of the block at once.
+- Nothing goes into a document of your own until you drag it there. The
+  photos you have not placed can be put on new pages at the end, if asked.
+- **The pictures the document already has** can be handled too: delete one
+  (with its caption), take it out as a file onto the list, or *Edit here* —
+  it becomes a photo you can resize, turn and move where it stands. A table
+  of photos made earlier comes back as a block, all its photos at once.
+- *Undo the last save* puts the document back as it was.
 - Works with `.docx`. An old `.doc` file is recognised by its content, even
   when its name ends in `.docx`, and the program says what to do. When
   Microsoft Word (Windows) or LibreOffice is installed it offers to convert a
-  copy. The original file is never changed.
+  copy.
 
 The pages are drawn by [rdocx](https://pypi.org/project/rdocx/), not by Word
 itself, so a page may differ from Word in small details such as line breaks.

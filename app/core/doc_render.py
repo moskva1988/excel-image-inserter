@@ -77,6 +77,7 @@ class CellBox:
     table: int              # number of the top-level table in the document
     row: int
     col: int
+    used: float = 0.0       # how far down from its top the text in it reaches
 
     @property
     def key(self) -> tuple:
@@ -184,14 +185,32 @@ class RenderedDoc:
     """One laid-out document: page sizes, page pictures, and where its cells
     and paragraphs are.
 
-    ``inserted`` and ``anchored`` come from the writer (see DocPlan): what it
-    added to a document that existed before. Tables and paragraphs are then
-    numbered as in the original document, and the added ones are not offered
-    as places to put photos."""
+    ``inserted``, ``anchored`` and ``in_cells`` come from the writer (see
+    DocPlan): what it added to a document that existed before. Tables and
+    paragraphs are then numbered as in the original document, and the added
+    ones are not offered as places to put photos.
 
-    def __init__(self, data: bytes, inserted=(), anchored=None):
+    ``removed``, ``removed_tables``: what the writer took away with its
+    pictures; the numbers given here stay those of the document as it was
+    opened. ``pictures``: the pictures the document had and still has.
+
+    ``cell_photos``: {(table, row, col): (page, rect)} of the photos put into
+    the document's own cells. ``block_frames``: {paragraph: [(page, rect)]} of
+    the tables made under paragraphs. ``existing``: {picture number: (page,
+    rect)} of the pictures the document had before."""
+
+    @classmethod
+    def of(cls, data: bytes, plan) -> "RenderedDoc":
+        """The drawn document with all the writer knows about it (a DocPlan)."""
+        return cls(data, plan.inserted, plan.anchored, plan.in_cells, plan.removed,
+                   plan.removed_tables, plan.pictures)
+
+    def __init__(self, data: bytes, inserted=(), anchored=None, in_cells=(), removed=(),
+                 removed_tables=(), pictures=()):
         self._inserted = sorted(inserted)
         self._added = set(self._inserted)
+        self._removed = sorted(removed)
+        self._removed_tables = sorted(removed_tables)
         self._doc = rdocx.Document.from_bytes(for_drawing(data))
         self.page_count = self._doc.page_count(**_FONTS)
         self.pages: list[tuple[float, float]] = []
@@ -208,6 +227,60 @@ class RenderedDoc:
         self.cells: list[CellBox] = self._find_cells(data)
         self.paragraphs: list[ParaBox] = self._find_paragraphs()
         self.placed: list[PlacedPhoto] = self._find_placed(anchored or {})
+        self.block_frames: dict[int, list] = {}
+        for frag in self._fragments:
+            if frag.body_index in (anchored or {}):
+                b = frag.bounds
+                self.block_frames.setdefault(anchored[frag.body_index], []).append(
+                    (frag.physical_page - 1, (b.x, b.y, b.width, b.height)))
+        self.cell_photos: dict[tuple, tuple] = self._find_cell_photos(in_cells)
+        self.existing: dict[int, tuple] = self._find_existing(pictures)
+
+    @staticmethod
+    def _as_opened(n: int, gone: list) -> int:
+        """A number counted among what is left → the number it had before
+        the items in ``gone`` were taken away."""
+        for g in gone:
+            if g <= n:
+                n += 1
+        return n
+
+    def _original(self, body: int) -> int:
+        """Position of a top-level item of the drawn document → its position
+        in the document as it was opened."""
+        return self._as_opened(body - bisect_left(self._inserted, body), self._removed)
+
+    def _find_existing(self, pictures) -> dict:
+        """Where the pictures the document had are drawn. A drawn picture is
+        one of them when it stands in a top-level item the writer did not add
+        and is not a photo the writer put into a cell; within one item they
+        come in the order of the file, and the size has to agree."""
+        if not pictures:
+            return {}
+        ours = {(page, tuple(round(v, 1) for v in rect)) for page, rect in self.cell_photos.values()}
+        by_item: dict[int, list] = {}
+        for page in range(self.page_count):
+            for rect in self.pictures(page):
+                if (page, tuple(round(v, 1) for v in rect)) in ours:
+                    continue
+                x, y = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
+                holder = None
+                for frag in self._fragments:
+                    b = frag.bounds
+                    if frag.physical_page - 1 == page and b.x - 2 <= x <= b.x + b.width + 2 \
+                            and b.y - 2 <= y <= b.y + b.height + 2:
+                        holder = frag.body_index       # the last one: the innermost in reading order
+                if holder is None or holder in self._added:
+                    continue                            # a header, a watermark, or one of the writer's
+                by_item.setdefault(self._original(holder), []).append((page, rect))
+        out = {}
+        for info in pictures:
+            drawn = by_item.get(info["body"], [])
+            match = next((i for i, (_page, rect) in enumerate(drawn)
+                          if abs(rect[2] - info["w"]) < 1.5 and abs(rect[3] - info["h"]) < 1.5), None)
+            if match is not None:
+                out[info["k"]] = drawn.pop(match)
+        return out
 
     def page_png(self, index: int, dpi: float = 110.0) -> bytes:
         return bytes(self._doc.render_page_to_png(index, float(dpi), **_FONTS))
@@ -286,7 +359,7 @@ class RenderedDoc:
         """
         file_tables = self._file_tables(data)
         tables = [body for kind, body in self._items if kind == "table" and body not in self._added]
-        number = {body: n for n, body in enumerate(tables)}
+        number = {body: self._as_opened(n, self._removed_tables) for n, body in enumerate(tables)}
         drawn: dict[int, list] = {}             # table body index -> [(page, xs, ys, text per row)]
         for frag in self._fragments:
             if frag.body_index not in number:
@@ -343,9 +416,44 @@ class RenderedDoc:
                         spans, at = [(c, 1) for c in range(len(xs) - 1)], xs
                     for col, width in spans:
                         if col + width < len(at):
-                            cells.append(CellBox(page, (at[col], ys[r], at[col + width] - at[col],
-                                                        ys[r + 1] - ys[r]), number[body], row, col))
+                            left, right = at[col], at[col + width]
+                            lowest = max((y for x, y, _n in self._body_texts(page)
+                                          if left - 0.5 <= x < right and ys[r] < y <= ys[r + 1] + 0.5),
+                                         default=None)
+                            cells.append(CellBox(page, (left, ys[r], right - left, ys[r + 1] - ys[r]),
+                                                 number[body], row, col,
+                                                 0.0 if lowest is None else lowest - ys[r] + 3.0))
         return cells
+
+    def _find_cell_photos(self, in_cells) -> dict:
+        """Where the photos put into the document's cells are drawn: the
+        picture of the size the writer gave, in or nearest to that cell."""
+        out = {}
+        for item in in_cells or ():
+            key, best = tuple(item["key"]), None
+            for cell in self.cells:
+                if cell.key != key:
+                    continue
+                cx, cy, cw, ch = cell.rect
+                for rect in self.pictures(cell.page):
+                    if abs(rect[2] - item["w"]) > 1.5 or abs(rect[3] - item["h"]) > 1.5:
+                        continue
+                    px, py = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
+                    away = max(cx - px, px - (cx + cw), 0.0) + max(cy - py, py - (cy + ch), 0.0)
+                    if best is None or away < best[0]:
+                        best = (away, cell.page, rect)
+            # a photo in front of the text may hang far out of a small cell
+            if best is not None and (best[0] < 60.0 or item.get("wrap") == "front"):
+                out[key] = (best[1], best[2])
+        return out
+
+    def cell_heights(self) -> dict:
+        """{(table, row, col): height}; the parts of a cell that runs over to
+        another page are added up."""
+        out: dict[tuple, float] = {}
+        for cell in self.cells:
+            out[cell.key] = out.get(cell.key, 0.0) + cell.rect[3]
+        return out
 
     def _find_paragraphs(self) -> list[ParaBox]:
         own = {body for kind, body in self._items if kind == "paragraph" and body not in self._added}
@@ -356,8 +464,7 @@ class RenderedDoc:
         out = []
         for body, frag in sorted(last.items()):
             b = frag.bounds
-            out.append(ParaBox(frag.physical_page - 1, (b.x, b.y, b.width, b.height),
-                               body - bisect_left(self._inserted, body)))
+            out.append(ParaBox(frag.physical_page - 1, (b.x, b.y, b.width, b.height), self._original(body)))
         return out
 
     def _find_placed(self, anchored: dict) -> list[PlacedPhoto]:

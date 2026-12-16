@@ -87,6 +87,12 @@ class DocPlan:
     inserted: list = field(default_factory=list)    # every item the writer added
     anchored: dict = field(default_factory=dict)    # a table of photos put under a paragraph ->
     #                                                 that paragraph's position in the original
+    in_cells: list = field(default_factory=list)    # photos put into the document's own cells:
+    #                                                 {"key", "w", "h", "wrap", "limited"}
+    # What the document had before, counted as in the document that was opened:
+    pictures: list = field(default_factory=list)    # its pictures still there (see word_writer.body_pictures)
+    removed: list = field(default_factory=list)     # top-level items taken away with their pictures
+    removed_tables: list = field(default_factory=list)      # ... and which tables those were
 
 
 def page_size(p: dict) -> tuple[float, float]:
@@ -104,7 +110,11 @@ def margins(p: dict) -> tuple[float, float, float, float]:
     return m, m, m, m
 
 
-def caption_for(kind: str, path: str, index: int, taken: datetime | None) -> str:
+def caption_for(kind: str, path: str, index: int, taken: datetime | None, own: dict | None = None) -> str:
+    """The caption of a photo. ``own`` may hold words a person wrote for it
+    ({path: text}); they stand in place of the automatic caption."""
+    if own and (own.get(path) or "").strip():
+        return own[path].strip()
     name = Path(path).stem
     if kind == "number":
         return f"Photo {index}"
@@ -117,18 +127,54 @@ def caption_for(kind: str, path: str, index: int, taken: datetime | None) -> str
     return ""
 
 
-def photo_frame(p: dict) -> tuple[int, float, float, float, float]:
+BLOCK_FRAME = 0.75      # a photo's frame under a paragraph: its height as a share of its width
+BLOCK_COLS = 4          # the most photos in a row there
+
+
+def block_caption(p: dict, block: dict) -> str:
+    """Which caption the photos of a block get. A block may switch captions on
+    or off for itself; switched on, it uses the kind chosen for the document,
+    or the photo number when that is "None"."""
+    kind = p.get("caption", "none")
+    wanted = block.get("captions")
+    if wanted is None:
+        return kind
+    if not wanted:
+        return "none"
+    return kind if kind != "none" else "number"
+
+
+def block_frame(p: dict, block: dict, sizes) -> tuple[int, float, float, float, float]:
     """For photos put under a paragraph of an existing document: (columns,
-    cell width, picture width, picture height, caption height). The same
-    Columns and Rows settings as for the new pages, so the photos come out
-    the same size in both places."""
+    cell width, picture width, picture height, caption height).
+
+    ``block``: "cols" (photos in a row), "width" (of a photo, points; without
+    it the photos fill the width of the text), "captions", and for a frame of
+    one's own shape "height" with "ratio" False (see block_fills). ``sizes``:
+    the photos' pixel sizes — the frame stands upright when most of them do."""
     page_w, page_h = page_size(p)
     ml, mt, mr, mb = margins(p)
-    cols, rows = max(1, int(p.get("cols", 2))), max(1, int(p.get("rows", 3)))
-    caption_h = float(p.get("caption_pt", 9)) * CAPTION_LINE if p.get("caption", "none") != "none" else 0.0
-    row_h = max(20.0, (page_h - mt - mb - SPACER_H - TAIL_H) / rows)
+    cols = max(1, min(BLOCK_COLS, int(block.get("cols") or p.get("cols", 2))))
+    caption_h = float(p.get("caption_pt", 9)) * CAPTION_LINE if block_caption(p, block) != "none" else 0.0
     cell_w = (page_w - ml - mr) / cols
-    return cols, cell_w, cell_w - 2 * CELL_PAD_X, max(12.0, row_h - caption_h - 2 * CELL_PAD_Y), caption_h
+    pic_w = cell_w - 2 * CELL_PAD_X
+    if block.get("width"):
+        pic_w = min(pic_w, max(24.0, float(block["width"])))
+        cell_w = pic_w + 2 * CELL_PAD_X             # a smaller photo: a narrower table, not wider gaps
+    sizes = list(sizes)
+    upright = 2 * sum(1 for w, h in sizes if h > w) > len(sizes)
+    pic_h = pic_w / BLOCK_FRAME if upright else pic_w * BLOCK_FRAME
+    if block.get("height") and not block.get("ratio", True):
+        pic_h = max(12.0, float(block["height"]))
+    tallest = page_h - mt - mb - caption_h - 2 * CELL_PAD_Y - 40      # a row stays whole on a page
+    return cols, cell_w, pic_w, max(12.0, min(pic_h, tallest)), caption_h
+
+
+def block_fills(p: dict, block: dict) -> bool:
+    """Whether the photos of a block are cut to fill their frame: when that
+    is chosen for the document, or when the block's frame was given a shape
+    of its own ("ratio" False) — a photo is never stretched out of shape."""
+    return bool(p.get("fill")) or not block.get("ratio", True)
 
 
 def _fit(box_w: float, box_h: float, img_w: float, img_h: float) -> tuple[float, float]:
@@ -146,7 +192,7 @@ def plan_document(p: dict, image_size, date_taken=None) -> DocPlan:
     page_w, page_h, margins of an existing document), cols, rows (per page),
     fill (crop photos to fill their frame), caption, caption_pt, title,
     use_groups, groups, first_number (of the first photo, when others stand
-    earlier in the document).
+    earlier in the document), own_captions ({path: words written for it}).
     """
     page_w, page_h = page_size(p)
     ml, mt, mr, mb = margins(p)
@@ -218,7 +264,8 @@ def plan_document(p: dict, image_size, date_taken=None) -> DocPlan:
                 px = cx + (cell_w - w) / 2
                 py = cy + CELL_PAD_Y + (pic_h - h) / 2
                 text = caption_for(caption_kind, path, index,
-                                   date_taken(path) if date_taken and caption_kind == "date" else None)
+                                   date_taken(path) if date_taken and caption_kind == "date" else None,
+                                   p.get("own_captions") if caption_kind != "none" else None)
                 cap = (cx, cy + row_h - caption_h - CELL_PAD_Y / 2, cell_w, caption_h) \
                     if caption_h else None
                 box = PhotoBox(path, index, page, len(block.rows), c, (cx, cy, cell_w, row_h),

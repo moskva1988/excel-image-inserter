@@ -215,32 +215,100 @@ def tab(qt_application, monkeypatch, form, photos):
     QSettings(ORG, ORG).clear()
 
 
+def paths_under(tab):
+    return {para: block["paths"] for para, block in tab._blocks.items()}
+
+
+def in_cells(tab):
+    return {key: photo["path"] for key, photo in tab._placements.items()}
+
+
+def test_nothing_goes_into_a_document_of_ones_own_until_it_is_dragged_there(tab, photos):
+    assert tab.params()["groups"][0]["images"] == [] and not tab.cb_grid.isChecked()
+    assert not tab.cb_grid.isHidden()
+    tab.cb_grid.setChecked(True)                                      # asked for: the rest on new pages
+    assert tab.params()["groups"][0]["images"] == photos
+    tab.rb_new.setChecked(True)                                       # a new document is those pages
+    tab._on_file_mode_changed()
+    assert tab.cb_grid.isHidden() and tab.params()["groups"][0]["images"] == photos
+
+
 def test_a_photo_has_one_place_only(tab, photos):
-    tab._on_photos_dropped_under(photos[:3], 1)
-    assert tab.params()["after"] == [{"para": 1, "paths": photos[:3]}]
+    tab.cb_grid.setChecked(True)
+    tab._on_block_drop(photos[:3], 1, -1)
+    after = tab.params()["after"]
+    assert [(b["para"], b["paths"]) for b in after] == [(1, photos[:3])]
     assert tab.params()["groups"][0]["images"] == photos[3:]          # the rest go to the new pages
     assert tab.params()["first_number"] == 4
 
     tab._on_photos_dropped([photos[1]], (0, 1, 2))                    # from under the line into a cell
-    assert tab._under == {1: [photos[0], photos[2]]} and tab._placements == {(0, 1, 2): photos[1]}
-    tab._on_photos_dropped_under([photos[1]], 3)                      # and under another line
-    assert tab._placements == {} and tab._under == {1: [photos[0], photos[2]], 3: [photos[1]]}
+    assert paths_under(tab) == {1: [photos[0], photos[2]]} and in_cells(tab) == {(0, 1, 2): photos[1]}
+    tab._on_block_drop([photos[1]], 3, -1)                            # and under another line
+    assert in_cells(tab) == {} and paths_under(tab) == {1: [photos[0], photos[2]], 3: [photos[1]]}
 
-    tab._on_under_photos_swapped(photos[0], photos[1])
-    assert tab._under == {1: [photos[1], photos[2]], 3: [photos[0]]}
-    tab._on_under_photo_removed(photos[0])
-    assert tab._under == {1: [photos[1], photos[2]]}                  # an emptied place is forgotten
-    assert "2 under text" in tab.lbl_preview_info.text()
+    tab._on_block_photo_removed(photos[0])
+    assert paths_under(tab) == {1: [photos[2]], 3: [photos[1]]}
+    tab._on_block_removed(3)
+    assert paths_under(tab) == {1: [photos[2]]}
+    assert "1 under text" in tab.lbl_preview_info.text()
 
-    tab.library.remove([photos[1]])                                   # taken off the list: gone from the document
-    assert tab._under == {1: [photos[2]]}
+    tab.library.remove([photos[2]])                                   # taken off the list: gone from the document
+    assert paths_under(tab) == {}                                     # an emptied place is forgotten
+    tab._on_block_drop([photos[0]], 1, -1)
     tab.rb_new.setChecked(True)
     tab._on_file_mode_changed()
-    assert tab._under == {} and tab.params()["after"] == []           # a new document has no lines to stand under
+    assert tab._blocks == {} and tab.params()["after"] == []          # a new document has no lines to stand under
+
+
+def test_a_photo_goes_to_the_spot_it_is_dropped_on(tab, photos):
+    """Photos of a block are put in order by where they are dropped — also
+    back into the row they were taken from."""
+    tab._on_block_drop(photos[:3], 1, -1)
+    tab._on_block_drop([photos[3]], 1, 1)                             # from the list, between the first two
+    assert paths_under(tab) == {1: [photos[0], photos[3], photos[1], photos[2]]}
+    tab._on_block_drop([photos[0]], 1, 4)                             # the first one to the end
+    assert paths_under(tab) == {1: [photos[3], photos[1], photos[2], photos[0]]}
+    tab._on_block_drop([photos[2]], 1, 0)                             # the third to the front
+    assert paths_under(tab) == {1: [photos[2], photos[3], photos[1], photos[0]]}
+    tab._on_block_drop([photos[3]], 3, -1)                            # by mistake under another line...
+    assert paths_under(tab) == {1: [photos[2], photos[1], photos[0]], 3: [photos[3]]}
+    tab._on_block_drop([photos[3]], 1, 1)                             # ...and back where it was
+    assert paths_under(tab) == {1: [photos[2], photos[3], photos[1], photos[0]]}
+
+
+def test_a_block_keeps_its_own_settings_and_the_next_one_starts_from_them(tab, photos):
+    tab._on_block_drop(photos[:2], 1, -1)
+    tab._on_block_changed(1, {"width": 150.0})
+    tab._on_block_changed(1, {"cols": 3})
+    tab._on_block_changed(1, {"captions": False})
+    tab._on_block_changed(1, {"borders": False})
+    block = tab.params()["after"][0]
+    assert (block["cols"], block["captions"], block["borders"]) == (3, False, False)
+    assert block["width"] is None                                     # other columns: the photos fill them again
+    tab._on_block_drop([photos[2]], 3, -1)
+    second = tab.params()["after"][1]
+    assert (second["cols"], second["captions"], second["borders"]) == (3, False, False)
+
+
+def test_a_photo_in_a_cell_keeps_its_own_size_and_wrapping(tab, photos):
+    tab._on_photos_dropped([photos[0]], (0, 1, 2))
+    place = tab.params()["placements"][0]
+    assert (place["size"], place["wrap"]) == ("cell", "inline")       # it starts fitted to its cell
+    tab._on_cell_photo_changed((0, 1, 2), {"wrap": "front"})
+    tab._on_cell_photo_changed((0, 1, 2), {"size": "custom", "width": 96.0})
+    place = tab.params()["placements"][0]
+    assert (place["size"], place["wrap"], place["width"]) == ("custom", "front", 96.0)
+    tab._on_cell_photo_moved((0, 1, 2), (0, 2, 2))                    # it takes its settings along
+    place = tab.params()["placements"][0]
+    assert (place["row"], place["size"], place["wrap"], place["width"]) == (2, "custom", "front", 96.0)
+    tab._on_photos_dropped([photos[1]], (0, 3, 2))                    # the next photo: the wrapping chosen last
+    assert tab._placements[(0, 3, 2)]["wrap"] == "front" and tab._placements[(0, 3, 2)]["size"] == "cell"
+    tab._on_cell_photo_removed((0, 2, 2))
+    assert in_cells(tab) == {(0, 3, 2): photos[1]}
 
 
 def test_saving_puts_the_photos_under_the_line(tab, photos, form):
-    tab._on_photos_dropped_under(photos[:2], 1)
+    tab._on_block_drop(photos[:2], 1, -1)
     tab.cb_grid.setChecked(False)
     tab._do_create()
     tab.worker.wait(20000)
