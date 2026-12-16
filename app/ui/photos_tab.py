@@ -921,6 +921,8 @@ class PhotosTab(QWidget):
         self._preview_token += 1
         ratio = self.preview.devicePixelRatioF()
         side = int(max(self.preview.width(), self.preview.height(), 400) * ratio)
+        if self.cb_erase.isChecked():
+            self.lbl_erase_status.setText("Looking for dates on this photo...")
         self._renderer.request(self._preview_token, path, self.build_config(),
                                max_side=min(side, 2400), mode=self._preview_mode())
 

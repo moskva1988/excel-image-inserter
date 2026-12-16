@@ -26,6 +26,12 @@ import numpy as np
 
 DEFAULT_TOLERANCE = 40          # colour distance; larger finds more
 _CACHE_BYTES = 160 * 1024 * 1024
+# What keeps the automatic search quick and modest. A photo of a nameplate, of
+# a page or of a row of bolts is full of "lines of glyphs"; taking each for a
+# date erased the wrong things and took minutes.
+_MAX_AUTO = 3                   # dates offered on one photo
+_MAX_LINES = 40                 # lines of text looked at in one band
+_FILL_PIXELS = 60_000           # more erased pixels than this are repaired on a smaller copy
 
 
 @dataclass
@@ -114,6 +120,9 @@ def _grow_line(rgb, color, seed_box, tolerance) -> StampHit | None:
         h0 = int(hs.max())
 
     ink = np.isin(labels, members).astype(np.uint8) * 255
+    # the colour as it is on the photo: what was asked for may come from a
+    # smaller, blurred copy
+    color = np.median(rgb[strip_top:strip_top + ink.shape[0]][ink > 0], axis=0)
     grow = max(2, round(0.08 * h0))     # covers the JPEG halo and a thin outline
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1))
     erased = cv2.dilate(ink, kernel)
@@ -238,16 +247,35 @@ def detect_like(rgb: np.ndarray, ref: dict,
 
 
 # ── Filling ───────────────────────────────────────────────────────────────────
-def fill(rgb: np.ndarray, hit: StampHit) -> np.ndarray:
-    """RGB patch for ``hit.region`` with the stamp painted out."""
-    l, t, r, b = hit.region
-    bgr = np.ascontiguousarray(rgb[t:b, l:r, ::-1])
+def _inpaint(bgr: np.ndarray, mask: np.ndarray, radius: int) -> np.ndarray:
     try:
         out = np.zeros_like(bgr)
         # xphoto wants the opposite mask: non-zero marks pixels to keep
-        cv2.xphoto.inpaint(bgr, cv2.bitwise_not(hit.mask), out, cv2.xphoto.INPAINT_FSR_FAST)
+        cv2.xphoto.inpaint(bgr, cv2.bitwise_not(mask), out, cv2.xphoto.INPAINT_FSR_FAST)
+        return out
     except Exception:           # contrib module missing or it refused the input
-        out = cv2.inpaint(bgr, hit.mask, max(3, hit.glyph_h // 12), cv2.INPAINT_TELEA)
+        return cv2.inpaint(bgr, mask, max(3, radius), cv2.INPAINT_TELEA)
+
+
+def fill(rgb: np.ndarray, hit: StampHit) -> np.ndarray:
+    """RGB patch for ``hit.region`` with the stamp painted out.
+
+    The repair takes time in proportion to the number of erased pixels (about
+    half a minute per million), so when there are more than ``_FILL_PIXELS``
+    of them (a date on a very large photo, a big marked rectangle) it is done
+    on a smaller copy and the result is enlarged."""
+    l, t, r, b = hit.region
+    bgr = np.ascontiguousarray(rgb[t:b, l:r, ::-1])
+    h, w = hit.mask.shape
+    k = min(1.0, (_FILL_PIXELS / max(1, cv2.countNonZero(hit.mask))) ** 0.5)
+    if k < 1.0:
+        size = (max(8, round(w * k)), max(8, round(h * k)))
+        small = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+        small_mask = (cv2.resize(hit.mask, size, interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
+        out = _inpaint(small, small_mask, int(hit.glyph_h * k) // 12)
+        out = cv2.resize(out, (w, h), interpolation=cv2.INTER_CUBIC)
+    else:
+        out = _inpaint(bgr, hit.mask, hit.glyph_h // 12)
     out = np.where(hit.mask[..., None] > 0, out, bgr)
     return np.ascontiguousarray(out[..., ::-1])
 
@@ -316,11 +344,47 @@ def _overlaps(a, b) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
+def _date_like(hit: StampHit, width: int, height: int) -> bool:
+    """A camera prints the date short and close to the edge. "2024/10/06
+    10:51:33" is some 13 glyph heights wide; a line across most of the photo,
+    or one far from the edge, is something in the scene."""
+    w, _h = hit.size
+    _l, t, _r, b = hit.ink_box
+    return 4 * hit.glyph_h <= w <= min(0.6 * width, 16 * hit.glyph_h) \
+        and min(t, height - b) <= 0.12 * height
+
+
+def _alone(hit: StampHit, lines: list) -> bool:
+    """A date stands by itself, or with the time next to it. Three or more
+    lines of one size and colour are text in the scene: a page, a nameplate."""
+    alike = 0
+    for other in lines:
+        if other is hit or abs(other.glyph_h - hit.glyph_h) > 0.35 * hit.glyph_h:
+            continue
+        if sum((a - b) ** 2 for a, b in zip(other.color, hit.color)) <= 60 * 60:
+            alike += 1
+    return alike <= 1
+
+
+def _same_line(a: StampHit, b: StampHit) -> bool:
+    """Found twice. A date printed over text in the scene overlaps that text,
+    but is of another colour."""
+    return _overlaps(a.box, b.box) and \
+        sum((x - y) ** 2 for x, y in zip(a.color, b.color)) <= 60 * 60
+
+
+def _corner_distance(hit: StampHit, width: int, height: int) -> float:
+    l, t, r, b = hit.ink_box
+    x, y = (l + r) / 2, (t + b) / 2
+    return min(x, width - x) + min(y, height - y)
+
+
 def detect_auto(rgb: np.ndarray, tolerance: float = DEFAULT_TOLERANCE) -> list[StampHit]:
-    """Every date-like line of text near the top or the bottom edge."""
+    """Date-like lines of text near the top or the bottom edge: the ones
+    nearest to a corner first, at most ``_MAX_AUTO``."""
     H, W = rgb.shape[:2]
     long_side = max(H, W)
-    hits: list[StampHit] = []
+    lines: list[StampHit] = []              # every line of text found, a date or not
     band = int(0.3 * H)
     for top in (H - band, 0):
         strip = rgb[top:top + band]
@@ -328,14 +392,17 @@ def detect_auto(rgb: np.ndarray, tolerance: float = DEFAULT_TOLERANCE) -> list[S
         small = strip if f == 1.0 else cv2.resize(
             strip, (int(W * f), max(1, int(band * f))), interpolation=cv2.INTER_AREA)
         hmin, hmax = 0.011 * long_side * f, 0.075 * long_side * f
-        for colour, (l, t, r, b), _count in _text_lines(small, max(6, hmin), hmax, 6, 4.0):
+        found = _text_lines(small, max(6, hmin), hmax, 6, 4.0)
+        for colour, (l, t, r, b), _count in found[:_MAX_LINES]:
             seed = (int(l / f), int(t / f) + top, int(r / f) + 1, int(b / f) + 1 + top)
             hit = _grow_line(rgb, colour, seed, tolerance)
-            if hit is not None and not any(_overlaps(hit.box, other.box) for other in hits):
-                hits.append(hit)
+            if hit is not None and not any(_same_line(hit, other) for other in lines):
+                lines.append(hit)
         if H <= 2 * band:                   # the two bands would cover the same rows
             break
-    return hits
+    dates = [hit for hit in lines if _date_like(hit, W, H) and _alone(hit, lines)]
+    dates.sort(key=lambda hit: _corner_distance(hit, W, H))
+    return dates[:_MAX_AUTO]
 
 
 # ── Areas the user marks ──────────────────────────────────────────────────────
@@ -362,7 +429,9 @@ def detect_in_rect(rgb: np.ndarray, box, tolerance: float = DEFAULT_TOLERANCE) -
     if r - l < 4 or b - t < 4:
         return None
     sub = rgb[t:b, l:r]
-    f = min(1.0, 1200 / (r - l))
+    # Text counts only when it is at least a fifth of the rectangle's height,
+    # so 220 rows are enough to see it; a larger copy only takes longer.
+    f = min(1.0, 1200 / (r - l), 220 / (b - t))
     small = sub if f == 1.0 else cv2.resize(
         sub, (int((r - l) * f), max(1, int((b - t) * f))), interpolation=cv2.INTER_AREA)
     # Text counts only if it fills the rectangle: at least half its width,

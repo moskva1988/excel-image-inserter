@@ -3,7 +3,7 @@ import pytest
 from PIL import Image
 
 from app.core import stamp_eraser as se
-from stamp_cases import ORANGE, psnr, stamped, surface
+from stamp_cases import ORANGE, psnr, stamped, surface, with_rows_of_bolts, with_text_all_over
 
 
 @pytest.fixture(scope="module")
@@ -127,6 +127,59 @@ def test_auto_search_on_a_large_photo_and_small_stamp():
     with_date, _clean, box, _point = stamped(surface(4000, 3000, seed=4), size_pct=2.0, margin=(90, 80))
     hits = se.detect_auto(np.asarray(with_date))
     assert len(hits) == 1 and near(hits[0].ink_box, box, slack=6)
+
+
+# A photo of a notice or of a row of bolts is full of "lines of glyphs". Each
+# was once taken for a date: the wrong things were erased, and repairing a
+# dozen wide areas kept the program busy for minutes.
+def test_text_in_the_scene_is_not_taken_for_dates():
+    light = Image.fromarray((np.asarray(surface(2400, 1800, seed=8)) * 0.5 + 110).astype(np.uint8))
+    for size_pct in (1.5, 2.5):
+        assert se.detect_auto(np.asarray(with_text_all_over(light, size_pct))) == []
+
+
+def test_rows_of_alike_things_are_not_taken_for_dates():
+    light = Image.fromarray((np.asarray(surface(2400, 1800, seed=9)) * 0.5 + 110).astype(np.uint8))
+    for step_pct in (2.3, 3.8):
+        assert se.detect_auto(np.asarray(with_rows_of_bolts(light, step_pct))) == []
+
+
+def test_date_is_still_found_on_a_photo_full_of_text():
+    light = Image.fromarray((np.asarray(surface(2400, 1800, seed=8)) * 0.5 + 110).astype(np.uint8))
+    with_date, _clean, box, _point = stamped(with_text_all_over(light), text="2024/10/06 10:51")
+    hits = se.detect_auto(np.asarray(with_date))
+    assert len(hits) == 1 and near(hits[0].ink_box, box, slack=6)
+
+
+def test_no_more_than_a_few_dates_are_offered():
+    base = surface(2400, 1800, seed=11)
+    img = base
+    for i, (text, margin) in enumerate([("2024/10/06", (60, 50)), ("11.02.2019", (1500, 50)),
+                                        ("07-03-2021", (60, 1620)), ("15:42:07", (1500, 1620))]):
+        colour = [(255, 150, 20), (250, 250, 250), (230, 40, 30), (255, 230, 0)][i]
+        img = stamped(img, text=text, color=colour, size_pct=2.4, margin=margin)[0]
+    hits = se.detect_auto(np.asarray(img))
+    assert 1 <= len(hits) <= se._MAX_AUTO
+
+
+def test_large_area_is_repaired_on_a_smaller_copy(monkeypatch):
+    """The time of the repair grows with the area, so the area is bounded."""
+    with_date, _clean, _box, point = stamped(surface(4000, 3000, seed=4), size_pct=5.5, margin=(90, 80))
+    rgb = np.asarray(with_date)
+    hit = se.detect_at(rgb, *point)
+    assert np.count_nonzero(hit.mask) > 1.5 * se._FILL_PIXELS
+    seen = []
+    real = se._inpaint
+    monkeypatch.setattr(se, "_inpaint", lambda bgr, mask, radius: seen.append(np.count_nonzero(mask))
+                        or real(bgr, mask, radius))
+    patch = se.fill(rgb, hit)
+    assert seen and seen[0] <= 1.25 * se._FILL_PIXELS
+    assert patch.shape[:2] == hit.mask.shape
+    l, t, r, b = hit.region
+    left = se._similar(patch, hit.color, se.DEFAULT_TOLERANCE)
+    assert left.mean() / 255 < 0.002                      # the date is gone
+    untouched = hit.mask == 0
+    assert (patch[untouched] == rgb[t:b, l:r][untouched]).all()
 
 
 def test_marked_rectangle_around_a_date_erases_only_the_glyphs(photo):

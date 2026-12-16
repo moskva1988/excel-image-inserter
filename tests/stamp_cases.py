@@ -67,3 +67,34 @@ def psnr(a, b, box):
     y = np.asarray(b)[t:b_, l:r].astype(float)
     mse = ((x - y) ** 2).mean()
     return 99.0 if mse == 0 else 10 * np.log10(255 ** 2 / mse)
+
+
+def with_text_all_over(base, size_pct=1.6, color=(25, 25, 25), seed=7):
+    """The photo with lines of words across it from top to bottom, as on a
+    nameplate, a notice or a page."""
+    rng = np.random.default_rng(seed)
+    img = base.copy()
+    draw = ImageDraw.Draw(img)
+    size = base.width * size_pct / 100
+    font = resolve_font("Arial Bold", size)
+    words = "SAFETY FIRST NO SMOKING PUMP ROOM VALVE 12 TANK 4P SWL 25T 2019 INSPECTED".split()
+    y = size
+    while y < base.height - 2 * size:
+        x = size
+        while x < base.width * 0.9:
+            word = words[int(rng.integers(len(words)))]
+            draw.text((x, y), word, font=font, fill=color)
+            x += draw.textlength(word + " ", font=font)
+        y += 1.6 * size
+    return img
+
+
+def with_rows_of_bolts(base, step_pct=2.6, color=(35, 35, 40)):
+    img = base.copy()
+    draw = ImageDraw.Draw(img)
+    step = int(base.width * step_pct / 100)
+    r = step // 3
+    for y in range(step, base.height - step, step):
+        for x in range(step, base.width - step, step):
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+    return img

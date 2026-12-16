@@ -38,6 +38,37 @@ def _photo_file(folder: str) -> str:
     return path
 
 
+def _date_on_a_large_photo(folder: str) -> str:
+    """A date on a 12-megapixel photo, found and erased the way the Photos tab
+    does it: in a thread of its own. Returns how long it took."""
+    import threading
+    import time
+    from PIL import Image, ImageDraw, ImageFont
+    from app.core import imaging
+    photo = Image.linear_gradient("L").resize((4000, 3000)).convert("RGB")
+    draw = ImageDraw.Draw(photo)
+    for y in range(300, 2700, 200):                 # a notice in the scene: not a date
+        draw.text((300, y), "NO SMOKING  PUMP ROOM  VALVE 12", fill=(20, 20, 20),
+                  font=ImageFont.load_default(110))
+    draw.text((2700, 2800), "2024/10/06 10:51", fill=(255, 150, 20), font=ImageFont.load_default(120))
+    path = os.path.join(folder, "large.jpg")
+    photo.save(path, quality=88)
+    cfg = imaging.with_defaults({"erase": {"auto": True}})
+    result = {}
+
+    def work():
+        started = time.time()
+        result["areas"] = len(imaging.erase_hits(path, cfg))
+        result["seconds"] = time.time() - started
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(90)
+    assert not thread.is_alive(), "still busy after 90 seconds"
+    assert result["areas"] == 1, f"{result['areas']} areas found instead of the one date"
+    return f"{result['seconds']:.1f} s"
+
+
 def _excel_file(folder: str, photo: str):
     import openpyxl
     from openpyxl.drawing.image import Image as SheetImage
@@ -98,6 +129,7 @@ def run(report=print) -> int:
         steps = [
             ("photo retouching", _photo_retouching),
             ("photo file and its dates", lambda: _photo_file(folder)),
+            ("date erased on a large photo", lambda: _date_on_a_large_photo(folder)),
             ("Excel file with a picture", lambda: _excel_file(folder, photo)),
             ("Word file drawn as a page", lambda: _word_file(photo)),
             ("support QR code", _support_code),
@@ -108,7 +140,8 @@ def run(report=print) -> int:
                 result = step()
                 if name.startswith("photo file"):
                     photo = result
-                report(f"SELF-CHECK ok: {name}")
+                    result = None
+                report(f"SELF-CHECK ok: {name}" + (f" ({result})" if result else ""))
             except Exception:
                 failed += 1
                 report(f"SELF-CHECK FAILED: {name}\n{traceback.format_exc()}")
