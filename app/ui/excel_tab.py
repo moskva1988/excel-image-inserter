@@ -6,31 +6,50 @@ import os
 from pathlib import Path
 
 import openpyxl
-from PyQt5.QtCore import Qt, QSize
-from PyQt5.QtGui import QIcon
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QFileDialog, QGridLayout, QHBoxLayout,
-    QHeaderView, QInputDialog, QMenu, QMessageBox, QSizePolicy,
-    QTreeWidgetItem, QVBoxLayout, QWidget,
+    QButtonGroup, QFileDialog, QGridLayout, QHBoxLayout, QMessageBox, QSplitter,
+    QVBoxLayout, QWidget,
 )
 
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CheckBox, ComboBox, DoubleSpinBox,
     EditableComboBox, FluentIcon, InfoBar, InfoBarPosition, LineEdit,
     PrimaryPushButton, ProgressBar, PushButton, RadioButton, SpinBox,
-    TreeWidget, isDarkTheme,
+    StrongBodyLabel, TransparentToolButton, isDarkTheme,
 )
 
 from app.core.excel_writer import InsertWorker
+from app.core import imaging
 from app.core.imaging import estimate_size
-from app.core.models import CROP_PRESETS, GROUP_ICON, GROUP_ICON_COLLAPSED
+from app.core.models import CROP_PRESETS
+from app.core.sheet_layout import plan_sheet
+from app.core.sheet_view import load_snapshot
 from app.ui.grid_preview import GridPreview
-from app.ui.widgets import make_card, placeholder_icon, settings_column
+from app.ui.groups_panel import GroupsPanel
+from app.ui.widgets import make_card, settings_column
 
-IMAGE_FILTER = "Images (*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff);;All Files (*)"
+
+class SnapshotLoader(QThread):
+    """Reads what a sheet already contains, off the UI thread."""
+
+    loaded = pyqtSignal(str, str, object)       # path, sheet, snapshot (None if unreadable)
+
+    def __init__(self, path: str, sheet: str):
+        super().__init__()
+        self.path, self.sheet = path, sheet
+
+    def run(self):
+        try:
+            snapshot = load_snapshot(self.path, self.sheet)
+        except Exception:
+            snapshot = None
+        self.loaded.emit(self.path, self.sheet, snapshot)
 
 
 class ExcelTab(QWidget):
+    photos_done = pyqtSignal(int)       # so many photos were inserted just now
+
     GROUP_ROLE = Qt.UserRole + 1
     PATH_ROLE = Qt.UserRole + 2
     TYPE_ROLE = Qt.UserRole + 3
@@ -40,16 +59,17 @@ class ExcelTab(QWidget):
         self.library = library
         self.thumbs = thumbs
         self.settings = settings
-        self._collapsed_groups: set[int] = set()
-        self._items_by_path: dict[str, QTreeWidgetItem] = {}
-        self._placeholder = placeholder_icon(48)
         self._display_aspect = 6.0 / 4.5
         self._cm_updating = False
+        self._size_cache: dict[str, tuple[float, int, int]] = {}
+        self._snapshot = None               # the chosen sheet as it is in the file
+        self._snapshot_of: tuple | None = None
+        self._snapshot_state = ""           # "", "loading", "shown", "failed"
+        self._loaders: list[SnapshotLoader] = []
         self.worker = None
         self._build_ui()
-        self.library.changed.connect(self._rebuild_tree)
-        self.thumbs.ready.connect(self._on_thumb_ready)
-        self._rebuild_tree()
+        self.panel.changed.connect(self._on_panel_changed)
+        self._on_panel_changed()
 
     @property
     def groups(self):
@@ -63,10 +83,19 @@ class ExcelTab(QWidget):
 
         body = QHBoxLayout()
         body.setSpacing(8)
-        left = QVBoxLayout()
-        left.setSpacing(6)
-        self._build_images_card(left)
-        body.addLayout(left, 1)
+        left = QSplitter(Qt.Vertical)
+        left.setChildrenCollapsible(False)
+        left.setHandleWidth(8)
+        left.setStyleSheet("QSplitter::handle { background: transparent; }")
+        self.panel = GroupsPanel(self.library, self.thumbs, self.settings,
+                                 estimate=self._estimate,
+                                 groups_label="Use groups (headers + TOC)")
+        left.addWidget(self.panel)
+        self._build_preview_card(left)
+        left.setStretchFactor(0, 1)
+        left.setStretchFactor(1, 1)
+        left.setSizes([380, 400])
+        body.addWidget(left, 1)
 
         scroll, col = settings_column()
         self._build_file_card(col)
@@ -154,79 +183,44 @@ class ExcelTab(QWidget):
         lay.addWidget(self.cb_toc)
 
         self.rb_new.toggled.connect(self._on_file_mode_changed)
+        self.combo_sheet.currentIndexChanged.connect(self._reload_snapshot)
+        self.cb_new_sheet.toggled.connect(self._reload_snapshot)
+        self.rb_new.toggled.connect(self._reload_snapshot)
         parent.addWidget(card)
         self.refresh_theme_labels()
 
-    def _build_images_card(self, parent):
-        card, lay = make_card("Images")
+    def _build_preview_card(self, parent):
+        card, lay = make_card()
+        head = QHBoxLayout()
+        head.addWidget(StrongBodyLabel("Sheet preview"))
+        self.lbl_preview_info = CaptionLabel("")
+        head.addWidget(self.lbl_preview_info, 1)
+        self.btn_zoom_out = TransparentToolButton(FluentIcon.ZOOM_OUT)
+        self.btn_zoom_in = TransparentToolButton(FluentIcon.ZOOM_IN)
+        self.lbl_zoom = CaptionLabel("70%")
+        self.lbl_zoom.setMinimumWidth(38)
+        self.lbl_zoom.setAlignment(Qt.AlignCenter)
+        for b in (self.btn_zoom_out, self.btn_zoom_in):
+            b.setFixedSize(28, 28)
+        self.btn_zoom_out.setToolTip("Zoom out (Ctrl + wheel)")
+        self.btn_zoom_in.setToolTip("Zoom in (Ctrl + wheel)")
+        head.addWidget(self.btn_zoom_out)
+        head.addWidget(self.lbl_zoom)
+        head.addWidget(self.btn_zoom_in)
+        lay.addLayout(head)
 
-        mode_row = QHBoxLayout()
-        self.cb_use_groups = CheckBox("Use groups (headers + TOC)")
-        self.cb_use_groups.toggled.connect(self._on_group_mode_toggled)
-        mode_row.addWidget(self.cb_use_groups)
-        mode_row.addStretch()
-        lay.addLayout(mode_row)
-
-        btn_row = QHBoxLayout()
-        self.btn_add_img = PushButton(FluentIcon.PHOTO, "Add images...")
-        self.btn_add_img.clicked.connect(self._add_images)
-        self.btn_add_group = PushButton(FluentIcon.ADD, "Group")
-        self.btn_add_group.clicked.connect(self._add_group)
-        self.btn_add_group.hide()
-        self.btn_remove = PushButton(FluentIcon.DELETE, "Remove")
-        self.btn_remove.clicked.connect(self._remove_selected)
-        self.btn_move_up = PushButton("▲")
-        self.btn_move_up.setMaximumWidth(40)
-        self.btn_move_up.setToolTip("Move up")
-        self.btn_move_up.clicked.connect(lambda: self._move_selected(-1))
-        self.btn_move_down = PushButton("▼")
-        self.btn_move_down.setMaximumWidth(40)
-        self.btn_move_down.setToolTip("Move down")
-        self.btn_move_down.clicked.connect(lambda: self._move_selected(1))
-        for b in (self.btn_add_img, self.btn_add_group, self.btn_remove,
-                  self.btn_move_up, self.btn_move_down):
-            btn_row.addWidget(b)
-        btn_row.addStretch()
-        lay.addLayout(btn_row)
-
-        group_sel_row = QHBoxLayout()
-        self.lbl_active_group = BodyLabel("Add to group:")
-        self.lbl_active_group.hide()
-        self.combo_active_group = ComboBox()
-        self.combo_active_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.combo_active_group.hide()
-        group_sel_row.addWidget(self.lbl_active_group)
-        group_sel_row.addWidget(self.combo_active_group)
-        lay.addLayout(group_sel_row)
-
-        self.tree = TreeWidget()
-        self.tree.setHeaderLabels(["", "Name", "Dimensions", "Size", "After", ""])
-        self.tree.setIconSize(QSize(48, 48))
-        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.tree.setRootIsDecorated(False)
-        self.tree.setColumnWidth(0, 86)
-        self.tree.setColumnWidth(2, 116)
-        self.tree.setColumnWidth(3, 96)
-        self.tree.setColumnWidth(4, 96)
-        self.tree.setColumnWidth(5, 40)
-        self.tree.header().setStretchLastSection(False)
-        self.tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tree.setMinimumHeight(200)
-        self.tree.setBorderVisible(True)
-        self.tree.setBorderRadius(6)
-        self.tree.itemClicked.connect(self._on_tree_click)
-        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.tree.customContextMenuRequested.connect(self._on_tree_context_menu)
-        lay.addWidget(self.tree, 1)
-
-        stats_row = QHBoxLayout()
-        self.lbl_img_count = BodyLabel("0 images")
-        self.lbl_total_size = CaptionLabel("")
-        stats_row.addWidget(self.lbl_img_count)
-        stats_row.addStretch()
-        stats_row.addWidget(self.lbl_total_size)
-        lay.addLayout(stats_row)
-        parent.addWidget(card, 1)
+        self.grid_preview = GridPreview(self.thumbs)
+        self.grid_preview.setToolTip(
+            "Drag the new photos to move the whole block to another cell.\n"
+            "Drop a photo on another one to swap them.")
+        self.grid_preview.start_cell_dragged.connect(self._on_start_cell_dragged)
+        self.grid_preview.photos_swapped.connect(self.library.swap)
+        self.btn_zoom_out.clicked.connect(lambda: self.grid_preview.step_zoom(-1))
+        self.btn_zoom_in.clicked.connect(lambda: self.grid_preview.step_zoom(1))
+        self.grid_preview.zoom_changed.connect(
+            lambda z: self.lbl_zoom.setText(f"{round(z * 100)}%"))
+        lay.addWidget(self.grid_preview, 1)
+        parent.addWidget(card)
 
     def _build_size_cards(self, parent):
         row = QHBoxLayout()
@@ -408,9 +402,14 @@ class ExcelTab(QWidget):
         row.addWidget(card, 1)
         parent.addLayout(row)
 
-        self.grid_preview = GridPreview()
-        self.grid_preview.setMinimumHeight(190)
-        parent.addWidget(self.grid_preview)
+        # everything that moves photos on the sheet refreshes the preview
+        for spin in (self.spin_gap_h, self.spin_gap_v, self.spin_cm_w, self.spin_cm_h,
+                     self.spin_aspect_w, self.spin_aspect_h):
+            spin.valueChanged.connect(self._on_settings_changed)
+        for combo in (self.combo_display_mode, self.combo_fixed_aspect):
+            combo.currentIndexChanged.connect(self._on_settings_changed)
+        self.rb_anchor_w.toggled.connect(self._on_settings_changed)
+        self.cb_toc.toggled.connect(self._on_settings_changed)
 
     # ── File/sheet management ─────────────────────────────────────────────
     def _on_file_mode_changed(self):
@@ -444,223 +443,61 @@ class ExcelTab(QWidget):
         if self.rb_open.isChecked() and os.path.exists(path):
             try:
                 wb = openpyxl.load_workbook(path, read_only=True)
+                self.combo_sheet.blockSignals(True)
                 self.combo_sheet.clear()
                 self.combo_sheet.addItems(wb.sheetnames)
+                self.combo_sheet.blockSignals(False)
                 wb.close()
             except Exception as e:
                 QMessageBox.warning(self, "Error", str(e))
+            self._snapshot_of = None        # a file picked again is read again
+            self._reload_snapshot()
 
-    # ── Groups ────────────────────────────────────────────────────────────
-    def _on_group_mode_toggled(self, enabled):
-        self.btn_add_group.setVisible(enabled)
-        self.cb_toc.setVisible(enabled)
-        self.lbl_active_group.setVisible(enabled)
-        self.combo_active_group.setVisible(enabled)
-        if not enabled:
-            self._collapsed_groups.clear()
-            self.library.flatten()
-        self._rebuild_tree()
+    # ── What the sheet already contains ───────────────────────────────────
+    def _wanted_snapshot(self) -> tuple | None:
+        """(path, sheet) whose content the preview should show, if any."""
+        path = self.le_file.text().strip()
+        sheet = self.combo_sheet.currentText()
+        if self.rb_open.isChecked() and not self.cb_new_sheet.isChecked() \
+                and sheet and path and os.path.exists(path):
+            return path, sheet
+        return None
 
-    def _add_group(self):
-        name, ok = QInputDialog.getText(self, "New Group", "Group title:")
-        if ok and name.strip():
-            index = self.library.add_group(name.strip())
-            self.combo_active_group.setCurrentIndex(index)
-
-    def _rename_group(self, gi):
-        name, ok = QInputDialog.getText(self, "Rename Group", "New title:",
-                                        text=self.groups[gi]["title"])
-        if ok and name.strip():
-            self.library.rename_group(gi, name.strip())
-
-    def _delete_group(self, gi):
-        if len(self.groups) <= 1:
+    def _reload_snapshot(self, *_):
+        wanted = self._wanted_snapshot()
+        if wanted == self._snapshot_of:
             return
-        g = self.groups[gi]
-        if g["images"] and QMessageBox.question(
-                self, "Delete Group", f"Delete '{g['title']}' with {len(g['images'])} images?",
-                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
-        self._collapsed_groups = {i - 1 if i > gi else i for i in self._collapsed_groups if i != gi}
-        self.library.delete_group(gi)
-
-    def _move_group(self, gi, direction):
-        new_gi = gi + direction
-        if not 0 <= new_gi < len(self.groups):
-            return
-        swap = {gi: new_gi, new_gi: gi}
-        self._collapsed_groups = {swap.get(c, c) for c in self._collapsed_groups}
-        self.library.move_group(gi, direction)
-        self._select(group=new_gi)
-
-    # ── Tree ──────────────────────────────────────────────────────────────
-    def _rebuild_tree(self):
-        max_w, max_h = self._get_resize_px()
-        use_groups = self.cb_use_groups.isChecked()
-        selected = {i.data(0, self.PATH_ROLE) for i in self.tree.selectedItems()}
-
-        prev_idx = self.combo_active_group.currentIndex()
-        self.combo_active_group.blockSignals(True)
-        self.combo_active_group.clear()
-        for gi, group in enumerate(self.groups):
-            self.combo_active_group.addItem(group["title"], userData=gi)
-        self.combo_active_group.setCurrentIndex(
-            prev_idx if 0 <= prev_idx < len(self.groups) else len(self.groups) - 1)
-        self.combo_active_group.blockSignals(False)
-
-        self.tree.clear()
-        self._items_by_path = {}
-        total_orig = total_est = 0.0
-        for gi, group in enumerate(self.groups):
-            collapsed = gi in self._collapsed_groups
-            if use_groups:
-                item = QTreeWidgetItem([
-                    GROUP_ICON_COLLAPSED if collapsed else GROUP_ICON,
-                    f"{group['title']} ({len(group['images'])})", "", "", "", ""])
-                item.setData(0, self.TYPE_ROLE, "group")
-                item.setData(0, self.GROUP_ROLE, gi)
-                font = item.font(1)
-                font.setBold(True)
-                item.setFont(1, font)
-                item.setSizeHint(0, QSize(0, 32))
-                self.tree.addTopLevelItem(item)
-            for p in group["images"]:
-                orig_mb, est_mb, w, h = estimate_size(p, max_w, max_h) \
-                    if os.path.exists(p) else (0.0, 0.0, 0, 0)
-                total_orig += orig_mb
-                total_est += est_mb
-                if use_groups and collapsed:
-                    continue
-                item = QTreeWidgetItem(["", Path(p).name, f"{w}×{h}" if w else "?",
-                                        f"{orig_mb:.2f} MB", f"{est_mb:.2f} MB", "×"])
-                item.setData(0, self.TYPE_ROLE, "image")
-                item.setData(0, self.PATH_ROLE, p)
-                item.setData(0, self.GROUP_ROLE, gi)
-                item.setToolTip(1, p)
-                item.setToolTip(5, "Remove from the list")
-                item.setTextAlignment(5, Qt.AlignCenter)
-                pm = self.thumbs.pixmap(p)
-                item.setIcon(0, QIcon(pm) if pm is not None and not pm.isNull()
-                             else self._placeholder)
-                self.tree.addTopLevelItem(item)
-                self._items_by_path[p] = item
-                if p in selected:
-                    item.setSelected(True)
-
-        n = self.library.count()
-        if use_groups:
-            self.lbl_img_count.setText(f"{n} images in {len(self.groups)} groups")
+        self._snapshot_of = wanted
+        self._snapshot = None
+        self.grid_preview.set_snapshot(None)
+        if wanted is None:
+            self._snapshot_state = ""
         else:
-            self.lbl_img_count.setText(f"{n} image{'s' if n != 1 else ''}")
-        self.lbl_total_size.setText(
-            f"Total: {total_orig:.2f} MB → {total_est:.2f} MB" if total_orig > 0 else "")
+            self._snapshot_state = "loading"
+            loader = SnapshotLoader(*wanted)
+            loader.loaded.connect(self._on_snapshot_loaded)
+            loader.finished.connect(lambda l=loader: self._loaders.remove(l) if l in self._loaders else None)
+            self._loaders.append(loader)
+            loader.start()
         self._on_settings_changed()
 
-    def _on_thumb_ready(self, path):
-        item = self._items_by_path.get(path)
-        if item is not None:
-            pm = self.thumbs.pixmap(path)
-            if pm is not None and not pm.isNull():
-                item.setIcon(0, QIcon(pm))
+    def _on_snapshot_loaded(self, path, sheet, snapshot):
+        if (path, sheet) != self._snapshot_of:
+            return                          # the user has moved on to another sheet
+        self._snapshot = snapshot
+        self._snapshot_state = "shown" if snapshot is not None else "failed"
+        self.grid_preview.set_snapshot(snapshot)
+        self._on_settings_changed()
 
-    def _select(self, path=None, group=None):
-        self.tree.clearSelection()
-        for i in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(i)
-            if (path is not None and item.data(0, self.PATH_ROLE) == path) or \
-               (group is not None and item.data(0, self.TYPE_ROLE) == "group"
-                    and item.data(0, self.GROUP_ROLE) == group):
-                self.tree.setCurrentItem(item)
-                return
-
-    def _on_tree_click(self, item, col):
-        tp = item.data(0, self.TYPE_ROLE)
-        if tp == "group" and col <= 1:
-            gi = item.data(0, self.GROUP_ROLE)
-            self._collapsed_groups ^= {gi}
-            self._rebuild_tree()
-        elif tp == "image" and col == 5:
-            self.library.remove([item.data(0, self.PATH_ROLE)])
-
-    def _on_tree_context_menu(self, pos):
-        item = self.tree.itemAt(pos)
-        if not item:
-            return
-        tp = item.data(0, self.TYPE_ROLE)
-        menu = QMenu(self)
-        if tp == "group":
-            gi = item.data(0, self.GROUP_ROLE)
-            menu.addAction("Rename group", lambda: self._rename_group(gi))
-            if len(self.groups) > 1:
-                menu.addAction("Delete group", lambda: self._delete_group(gi))
-            if gi > 0:
-                menu.addAction("Move group up", lambda: self._move_group(gi, -1))
-            if gi < len(self.groups) - 1:
-                menu.addAction("Move group down", lambda: self._move_group(gi, 1))
-        elif tp == "image":
-            path = item.data(0, self.PATH_ROLE)
-            gi = item.data(0, self.GROUP_ROLE)
-            chosen = [i.data(0, self.PATH_ROLE) for i in self.tree.selectedItems()
-                      if i.data(0, self.TYPE_ROLE) == "image"]
-            if path not in chosen:
-                chosen = [path]
-            if self.cb_use_groups.isChecked() and len(self.groups) > 1:
-                move_menu = menu.addMenu("Move to group...")
-                for i, g in enumerate(self.groups):
-                    if i != gi:
-                        move_menu.addAction(
-                            g["title"], lambda dst=i: self.library.move_to_group(chosen, dst))
-            menu.addAction("Remove", lambda: self.library.remove(chosen))
-        menu.exec_(self.tree.viewport().mapToGlobal(pos))
-
-    # ── Images ────────────────────────────────────────────────────────────
-    def _add_images(self):
-        gi = self.combo_active_group.currentData() if self.cb_use_groups.isChecked() else 0
-        start = self.settings.value("photos/last_dir", "") or ""
-        paths, _ = QFileDialog.getOpenFileNames(self, "Select Images", start, IMAGE_FILTER)
-        if not paths:
-            return
-        self.settings.setValue("photos/last_dir", str(Path(paths[0]).parent))
-        gi = gi if gi is not None else 0
-        self._collapsed_groups.discard(gi)
-        self.library.add(paths, gi)
-
-    def _remove_selected(self):
-        images, groups = [], []
-        for item in self.tree.selectedItems():
-            tp = item.data(0, self.TYPE_ROLE)
-            if tp == "image":
-                images.append(item.data(0, self.PATH_ROLE))
-            elif tp == "group" and self.cb_use_groups.isChecked():
-                groups.append(item.data(0, self.GROUP_ROLE))
-        if groups:
-            desc = f"{len(groups)} group(s)" + (f" and {len(images)} image(s)" if images else "")
-            if QMessageBox.question(self, "Remove", f"Remove {desc}?",
-                                    QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-                return
-        if images:
-            self.library.remove(images)
-        for gi in sorted(groups, reverse=True):
-            self._delete_group_silently(gi)
-
-    def _delete_group_silently(self, gi):
-        if len(self.groups) > 1:
-            self._collapsed_groups = {i - 1 if i > gi else i
-                                      for i in self._collapsed_groups if i != gi}
-            self.library.delete_group(gi)
-
-    def _move_selected(self, direction):
-        items = self.tree.selectedItems()
-        if not items:
-            return
-        item = items[0]
-        tp = item.data(0, self.TYPE_ROLE)
-        if tp == "group" and self.cb_use_groups.isChecked():
-            self._move_group(item.data(0, self.GROUP_ROLE), direction)
-        elif tp == "image":
-            path = item.data(0, self.PATH_ROLE)
-            if self.library.move_image(path, direction):
-                self._select(path=path)
+    def _on_start_cell_dragged(self, col: int, row: int):
+        """The block was dropped on another cell in the preview."""
+        for w in (self.le_start_col, self.spin_start_row):
+            w.blockSignals(True)
+        self.le_start_col.setText(openpyxl.utils.get_column_letter(col))
+        self.spin_start_row.setValue(row)
+        for w in (self.le_start_col, self.spin_start_row):
+            w.blockSignals(False)
+        self._on_settings_changed()
 
     # ── Settings ──────────────────────────────────────────────────────────
     def _get_resize_px(self):
@@ -672,22 +509,83 @@ class ExcelTab(QWidget):
                 return None
         return parse(self.combo_px_w), parse(self.combo_px_h)
 
+    def _estimate(self, path):
+        """Size of a photo once inserted with the Resize settings (for the list)."""
+        return estimate_size(path, *self._get_resize_px())
+
+    def _on_panel_changed(self):
+        self.cb_toc.setVisible(self.library.use_groups)
+        self._on_settings_changed()
+
     def _on_resize_changed(self, *_):
-        if self.library.count():
-            self._rebuild_tree()
+        if self.library.count() and hasattr(self, "panel"):
+            self.panel.refresh()
+
+    def _layout_params(self) -> dict | None:
+        """The insert settings that decide the layout; None while the start
+        column is not a valid column."""
+        start_col = self.le_start_col.text().strip().upper()
+        if not start_col.isalpha() or len(start_col) > 3 or start_col > "XFD" and len(start_col) == 3:
+            return None
+        px_w, px_h = self._get_resize_px()
+        use_groups = self.library.use_groups
+        return {
+            "groups": self.library.snapshot(),
+            "resize_px_w": px_w,
+            "resize_px_h": px_h,
+            "display_w_cm": self.spin_cm_w.value(),
+            "display_h_cm": self.spin_cm_h.value(),
+            "display_mode": self.combo_display_mode.currentIndex(),
+            "anchor_axis": "W" if self.rb_anchor_w.isChecked() else "H",
+            "fixed_aspect": self._current_fixed_aspect(),
+            "crop_ratio": CROP_PRESETS.get(self.combo_crop.currentText()),
+            "grid_cols": self.spin_cols.value(),
+            "start_col": start_col,
+            "start_row": self.spin_start_row.value(),
+            "placement": "in_cell" if self.combo_placement.currentIndex() == 1 else "over",
+            "gap_h_cm": self.spin_gap_h.value(),
+            "gap_v_cm": self.spin_gap_v.value(),
+            "create_toc": self.cb_toc.isChecked() and use_groups,
+            "use_groups": use_groups,
+        }
+
+    def _inserted_size(self, path, crop_ratio) -> tuple[int, int]:
+        """Pixel size of a photo once cropped for the sheet (cached per file)."""
+        try:
+            stamp = os.path.getmtime(path)
+            cached = self._size_cache.get(path)
+            if cached is None or cached[0] != stamp:
+                cached = (stamp, *imaging.image_size(path))
+                self._size_cache[path] = cached
+            _stamp, w, h = cached
+        except Exception:
+            return 4, 3
+        l, t, r, b = imaging.crop_box(w, h, crop_ratio)
+        return r - l, b - t
 
     def _on_settings_changed(self, *_):
-        if not hasattr(self, "grid_preview"):
+        if not hasattr(self, "grid_preview") or not hasattr(self, "combo_placement"):
             return
-        self.grid_preview.update_params(
-            groups=self.groups,
-            cols=self.spin_cols.value(),
-            crop_ratio=CROP_PRESETS.get(self.combo_crop.currentText()),
-            start_col=self.le_start_col.text().strip().upper() or "A",
-            start_row=self.spin_start_row.value(),
-            placement="in_cell" if self.combo_placement.currentIndex() == 1 else "over",
-            use_groups=self.cb_use_groups.isChecked(),
-        )
+        params = self._layout_params()
+        if params is None:
+            return
+        crop = params["crop_ratio"]
+        snapshot = self._snapshot
+        plan = plan_sheet(params, lambda path: self._inserted_size(path, crop),
+                          snapshot.row_px_as_set if snapshot is not None else None)
+        self.grid_preview.set_plan(plan, crop)
+        info = f"from {params['start_col']}{params['start_row']}"
+        if plan.images:
+            info += f" · rows {plan.start_row}–{plan.end_row - 1}"
+        if self._snapshot_state == "shown":
+            info += f" · on sheet “{snapshot.name}”"
+            if snapshot.truncated:
+                info += " (first part shown)"
+        elif self._snapshot_state == "loading":
+            info += " · reading the sheet…"
+        elif self._snapshot_state == "failed":
+            info += " · the sheet could not be read"
+        self.lbl_preview_info.setText(info)
 
     def _on_display_mode_changed(self, index):
         # Per image (0): anchor only. Fixed ratio (1): anchor + ratio. Manual (2): neither.
@@ -804,32 +702,17 @@ class ExcelTab(QWidget):
                 and self.combo_insert_after.currentIndex() > 0:
             insert_after_name = self.combo_insert_after.currentText()
 
-        px_w, px_h = self._get_resize_px()
-        use_groups = self.cb_use_groups.isChecked()
-        params = {
-            "excel_path": file_path if self.rb_open.isChecked() else None,
-            "save_path": file_path,
-            "sheet_new": sheet_new,
-            "sheet_name": sheet_name,
-            "insert_after_name": insert_after_name,
-            "groups": self.library.snapshot(),
-            "resize_px_w": px_w,
-            "resize_px_h": px_h,
-            "display_w_cm": self.spin_cm_w.value(),
-            "display_h_cm": self.spin_cm_h.value(),
-            "display_mode": self.combo_display_mode.currentIndex(),
-            "anchor_axis": "W" if self.rb_anchor_w.isChecked() else "H",
-            "fixed_aspect": self._current_fixed_aspect(),
-            "crop_ratio": CROP_PRESETS.get(self.combo_crop.currentText()),
-            "grid_cols": self.spin_cols.value(),
-            "start_col": start_col,
-            "start_row": self.spin_start_row.value(),
-            "placement": "in_cell" if self.combo_placement.currentIndex() == 1 else "over",
-            "gap_h_cm": self.spin_gap_h.value(),
-            "gap_v_cm": self.spin_gap_v.value(),
-            "create_toc": self.cb_toc.isChecked() and use_groups,
-            "use_groups": use_groups,
-        }
+        params = self._layout_params()
+        if params is None:
+            QMessageBox.warning(self, "Error", "Column must be between A and XFD.")
+            return
+        params.update(
+            excel_path=file_path if self.rb_open.isChecked() else None,
+            save_path=file_path,
+            sheet_new=sheet_new,
+            sheet_name=sheet_name,
+            insert_after_name=insert_after_name,
+        )
 
         self.btn_insert.setEnabled(False)
         self.progress.setValue(0)
@@ -847,6 +730,9 @@ class ExcelTab(QWidget):
         else:
             self.progress.setValue(100)
             self.lbl_status.setText("Done!")
+            self.photos_done.emit(self.library.count())
+            self._snapshot_of = None        # the file has changed: show it as it is now
+            self._reload_snapshot()
             InfoBar.success("Done", "Images inserted into the workbook.", duration=4000,
                             position=InfoBarPosition.BOTTOM, parent=self.window())
 
@@ -857,8 +743,10 @@ class ExcelTab(QWidget):
 
     def refresh_theme(self):
         self.refresh_theme_labels()
-        self.grid_preview.update()
+        self.grid_preview.viewport().update()
 
     def shutdown(self):
         if self.worker is not None and self.worker.isRunning():
             self.worker.wait(10000)
+        for loader in list(self._loaders):
+            loader.wait(10000)

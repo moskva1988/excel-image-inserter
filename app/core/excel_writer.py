@@ -1,4 +1,3 @@
-import math
 import os
 from io import BytesIO
 from pathlib import Path
@@ -14,7 +13,7 @@ from openpyxl.utils.units import pixels_to_EMU
 from openpyxl.styles import Font as XLFont, Alignment as XLAlignment, Border, Side, PatternFill
 
 from app.core import imaging
-from app.core.models import CM_TO_PX_96
+from app.core.sheet_layout import plan_sheet
 
 
 # ── Worker thread ──────────────────────────────────────────────────────────────
@@ -49,6 +48,33 @@ class InsertWorker(QThread):
             h = 15
         return h * 4 / 3
 
+    def _plan_and_prepare(self, ws):
+        """Process every photo once and plan the sheet from the results.
+        Returns (plan, {path: JPEG buffer})."""
+        p = self.p
+        total = sum(len(g["images"]) for g in p["groups"])
+        buffers = {}
+
+        def image_size(path):
+            self.status.emit(f"Processing {len(buffers) + 1}/{total}: {Path(path).name}")
+            # Same loader as the Photos section: upright pixels.
+            img, _info = imaging.open_image(path)
+            if img.mode == "RGBA":      # the sheet gets a JPEG — flatten on white
+                flat = PILImage.new("RGB", img.size, (255, 255, 255))
+                flat.paste(img, mask=img.getchannel("A"))
+                img = flat
+            img = imaging.crop_center(img, p["crop_ratio"])
+            img = imaging.fit_within(img, p["resize_px_w"], p["resize_px_h"])
+            buf = BytesIO()
+            img.save(buf, format="JPEG", quality=90)
+            buf.seek(0)
+            buffers[path] = buf
+            self.progress.emit(int(len(buffers) / total * 100))
+            return img.size
+
+        plan = plan_sheet(p, image_size, lambda row: self._row_height_px(ws, row))
+        return plan, buffers
+
     def _do_insert(self):
         p = self.p
         if p["excel_path"] and os.path.exists(p["excel_path"]):
@@ -72,157 +98,47 @@ class InsertWorker(QThread):
         else:
             ws = wb[sheet_name]
 
-        groups = p["groups"]
-        cols = p["grid_cols"]
-        start_col_idx = openpyxl.utils.column_index_from_string(p["start_col"])
-        start_row = p["start_row"]
-        use_groups = p.get("use_groups", False)
+        sheet_plan, buffers = self._plan_and_prepare(ws)
+        col_letter = get_column_letter(sheet_plan.start_col)
 
-        total_images = sum(len(g["images"]) for g in groups)
-        processed = 0
-        current_row = start_row
+        for text in sheet_plan.texts:
+            cell = ws[f"{get_column_letter(text.col)}{text.row}"]
+            cell.value = text.text
+            if text.kind == "toc_title":
+                cell.font = XLFont(bold=True, size=11, color="1F4E79")
+            elif text.kind == "header":
+                cell.font = XLFont(bold=True, size=12)
+                cell.alignment = XLAlignment(vertical="center")
+            elif text.kind == "toc_link":
+                cell.font = XLFont(size=10, color="0563C1", underline="single")
+                cell.hyperlink = f"#'{sheet_name}'!{col_letter}{text.link_row}"
+        for row, points in sheet_plan.row_heights_pt.items():
+            ws.row_dimensions[row].height = points
+        for col, chars in sheet_plan.col_widths_chars.items():
+            ws.column_dimensions[get_column_letter(col)].width = chars
+        if sheet_plan.hidden_rows:      # the contents list starts collapsed
+            ws.row_dimensions.group(*sheet_plan.hidden_rows, hidden=True, outline_level=1)
 
-        # Reserve rows for inline sheet TOC (collapsible group list)
-        inline_toc = use_groups and p.get("create_toc", False)
-        inline_toc_start = None
-        if inline_toc:
-            # Row for "Contents" label
-            col_letter = get_column_letter(start_col_idx)
-            ws[f"{col_letter}{current_row}"] = "▸ Contents"
-            ws[f"{col_letter}{current_row}"].font = XLFont(bold=True, size=11, color="1F4E79")
-            current_row += 1
-            inline_toc_start = current_row
-            # Reserve one row per group (will fill with links after placing images)
-            for _ in groups:
-                current_row += 1
-            current_row += 1  # blank row before images
-
-        toc_entries = []
-        group_header_rows = []  # track header row for each group
-
-        for group in groups:
-            title = group["title"]
-            images = group["images"]
-
-            if use_groups:
-                header_cell = f"{get_column_letter(start_col_idx)}{current_row}"
-                ws[header_cell] = title
-                ws[header_cell].font = XLFont(bold=True, size=12)
-                ws[header_cell].alignment = XLAlignment(vertical="center")
-                ws.row_dimensions[current_row].height = 22
-                toc_entries.append((title, sheet_name, header_cell))
-                group_header_rows.append(current_row)
-                current_row += 1
-
-            for i, img_path in enumerate(images):
-                self.status.emit(f"Processing {processed+1}/{total_images}: {Path(img_path).name}")
-
-                # Same loader as the Photos section: upright pixels.
-                img, _info = imaging.open_image(img_path)
-                if img.mode == "RGBA":      # the sheet gets a JPEG — flatten on white
-                    flat = PILImage.new("RGB", img.size, (255, 255, 255))
-                    flat.paste(img, mask=img.getchannel("A"))
-                    img = flat
-                img = imaging.crop_center(img, p["crop_ratio"])
-                img = imaging.fit_within(img, p["resize_px_w"], p["resize_px_h"])
-
-                buf = BytesIO()
-                img.save(buf, format="JPEG", quality=90)
-                buf.seek(0)
-
-                xl_img = XLImage(buf)
-                w_cm = p["display_w_cm"]
-                h_cm = p["display_h_cm"]
-                display_mode = p.get("display_mode", 1)
-                anchor_axis = p.get("anchor_axis", "W")
-                fixed_aspect = p.get("fixed_aspect", (4, 3))
-                if display_mode == 0:  # Per image — derive from image's own aspect
-                    iw, ih = img.size
-                    if iw > 0 and ih > 0:
-                        if anchor_axis == "W":
-                            h_cm = w_cm * (ih / iw)
-                        else:  # H
-                            w_cm = h_cm * (iw / ih)
-                elif display_mode == 1:  # Fixed ratio — derive from fixed_aspect
-                    aw, ah = fixed_aspect
-                    if aw > 0 and ah > 0:
-                        if anchor_axis == "W":
-                            h_cm = w_cm * (ah / aw)
-                        else:
-                            w_cm = h_cm * (aw / ah)
-                # else: Manual — use w_cm and h_cm as given
-                xl_img.width = w_cm * CM_TO_PX_96
-                xl_img.height = h_cm * CM_TO_PX_96
-
-                row_offset = i // cols
-                col_offset = i % cols
-                img_w_px = xl_img.width
-                img_h_px = xl_img.height
-
-                if p["placement"] == "in_cell":
-                    cell_col = start_col_idx + col_offset
-                    cell_row = current_row + row_offset
-                    ws.column_dimensions[get_column_letter(cell_col)].width = w_cm * 4.8
-                    ws.row_dimensions[cell_row].height = h_cm * 28.35
-                    ws.add_image(xl_img, f"{get_column_letter(cell_col)}{cell_row}")
-                else:
-                    gap_h_px = p.get("gap_h_cm", 0.5) * CM_TO_PX_96
-                    gap_v_px = p.get("gap_v_cm", 0.5) * CM_TO_PX_96
-                    # Pure EMU offsets from the grid's top-left anchor cell.
-                    # The X/Y position of this image relative to the start cell
-                    # is the SUM of all preceding image widths and gaps; we
-                    # encode it entirely in colOff/rowOff so the actual cell
-                    # widths/heights of the sheet never enter the calculation
-                    # (which is what caused the horizontal-collapse /
-                    # vertical-stretch artefacts on default-sized sheets).
-                    x_px = col_offset * (img_w_px + gap_h_px)
-                    y_px = row_offset * (img_h_px + gap_v_px)
-                    emu_w = pixels_to_EMU(img_w_px)
-                    emu_h = pixels_to_EMU(img_h_px)
-
-                    marker = AnchorMarker(
-                        col=start_col_idx - 1,
-                        colOff=pixels_to_EMU(x_px),
-                        row=current_row - 1,
-                        rowOff=pixels_to_EMU(y_px),
-                    )
-                    anchor = OneCellAnchor(
-                        _from=marker,
-                        ext=XDRPositiveSize2D(cx=emu_w, cy=emu_h),
-                    )
-                    xl_img.anchor = anchor
-                    ws.add_image(xl_img)
-
-                processed += 1
-                self.progress.emit(int(processed / total_images * 100))
-
-            image_rows = math.ceil(len(images) / cols) if images else 0
-            if p["placement"] == "in_cell":
-                current_row += image_rows
+        for place in sheet_plan.images:
+            xl_img = XLImage(buffers[place.path])
+            xl_img.width = place.w
+            xl_img.height = place.h
+            if place.in_cell:
+                ws.add_image(xl_img, f"{get_column_letter(place.col)}{place.row}")
             else:
-                img_total_h_px = image_rows * (h_cm * CM_TO_PX_96 + p.get("gap_v_cm", 0.5) * CM_TO_PX_96)
-                rows_consumed = 1
-                h_acc = 0
-                while h_acc < img_total_h_px:
-                    h_acc += self._row_height_px(ws, current_row + rows_consumed - 1)
-                    rows_consumed += 1
-                current_row += rows_consumed
+                # The position is kept as an offset from the anchor cell, so the
+                # sheet's own column widths and row heights don't shift it.
+                marker = AnchorMarker(
+                    col=place.col - 1, colOff=pixels_to_EMU(place.x_off),
+                    row=place.row - 1, rowOff=pixels_to_EMU(place.y_off),
+                )
+                xl_img.anchor = OneCellAnchor(
+                    _from=marker,
+                    ext=XDRPositiveSize2D(cx=pixels_to_EMU(place.w), cy=pixels_to_EMU(place.h)),
+                )
+                ws.add_image(xl_img)
 
-            if use_groups:
-                current_row += 1
-
-        # ── Inline sheet TOC (collapsible) ───────────────────────────────
-        if inline_toc and group_header_rows:
-            col_letter = get_column_letter(start_col_idx)
-            for gi, (group, header_row) in enumerate(zip(groups, group_header_rows)):
-                toc_r = inline_toc_start + gi
-                cell = f"{col_letter}{toc_r}"
-                ws[cell] = f"    {group['title']}"
-                ws[cell].font = XLFont(size=10, color="0563C1", underline="single")
-                ws[cell].hyperlink = f"#'{sheet_name}'!{col_letter}{header_row}"
-            # Group and collapse the TOC rows
-            ws.row_dimensions.group(inline_toc_start, inline_toc_start + len(groups) - 1,
-                                    hidden=True, outline_level=1)
+        toc_entries = [(title, sheet_name, cell) for title, cell in sheet_plan.toc_entries]
 
         # ── TOC sheet ─────────────────────────────────────────────────────
         if p.get("create_toc", False) and toc_entries:

@@ -1,174 +1,469 @@
-import math
+"""Sheet preview — the worksheet as the file will be laid out.
 
-from PyQt5.QtWidgets import QWidget
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QPainter, QPen, QColor, QFont
+Drawn to scale from the same plan the Excel writer uses, on top of what the
+sheet already contains. Cells keep their size however long the report is; the
+view scrolls and jumps to the start cell when it changes.
+
+The new photos can be dragged: onto the sheet to move the whole block (the
+start cell follows, cell by cell), or onto another photo to swap the two.
+"""
+
+from __future__ import annotations
+
+from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PyQt5.QtWidgets import QAbstractScrollArea, QFrame
 from openpyxl.utils import get_column_letter
 
-try:
-    from qfluentwidgets import isDarkTheme, themeColor
-except Exception:  # pragma: no cover — fallback if qfluentwidgets is missing
-    def isDarkTheme():
-        return False
+from qfluentwidgets import SmoothScrollDelegate, isDarkTheme, themeColor
 
-    def themeColor():
-        return QColor("#6366f1")
+from app.core.imaging import crop_box
+from app.core.sheet_layout import Axis, DEFAULT_COL_PX, DEFAULT_ROW_PX, SheetPlan
+from app.core.thumbs import pil_to_qimage
+
+ZOOM_STEPS = [0.4, 0.5, 0.7, 1.0]
+MAX_COL, MAX_ROW = 16384, 1048576
 
 
-# ── Grid preview widget ───────────────────────────────────────────────────────
-class GridPreview(QWidget):
-    HEADER_H = 16
-    ROW_NUM_W = 24
+class GridPreview(QAbstractScrollArea):
+    HEADER_H = 20
+    ROW_NUM_W = 44
 
-    def __init__(self):
-        super().__init__()
-        self.groups = []
-        self.cols = 2
-        self.crop_ratio = None
-        self.start_col = "A"
-        self.start_row = 1
-        self.placement = "over"
-        self.use_groups = False
-        self.setMinimumHeight(100)
-        self.setMaximumHeight(160)
+    zoom_changed = pyqtSignal(float)
+    start_cell_dragged = pyqtSignal(int, int)       # new start column, row (1-based)
+    photos_swapped = pyqtSignal(str, str)
 
-    def update_params(self, groups, cols, crop_ratio, start_col="A", start_row=1, placement="over", use_groups=False):
-        self.groups = groups
-        self.cols = max(1, cols)
-        self.crop_ratio = crop_ratio
-        self.start_col = start_col
-        self.start_row = start_row
-        self.placement = placement
-        self.use_groups = use_groups
-        self.update()
+    def __init__(self, thumbs, parent=None):
+        super().__init__(parent)
+        self._thumbs = thumbs
+        self._plan: SheetPlan | None = None
+        self._snapshot = None
+        self._crop_ratio = None
+        self._zoom = 0.7
+        self._origin = None             # start cell the scroll position belongs to
+        self._keep_scroll = False
+        self._cols = Axis(DEFAULT_COL_PX)
+        self._rows = Axis(DEFAULT_ROW_PX)
+        self._cells_by_row: dict[int, list] = {}
+        self._merge_at: dict[tuple, tuple] = {}
+        self._occupied: set[tuple] = set()
+        self._pictures: list[tuple] = []        # (PictureView, QPixmap | None)
+        self._photo_rects: list[tuple] = []     # (Placement, QRectF on screen)
+        self._drag = None
+        self.setFrameShape(QFrame.NoFrame)
+        self.setMinimumHeight(140)
+        self.viewport().setMouseTracking(True)
+        self.horizontalScrollBar().setSingleStep(24)
+        self.verticalScrollBar().setSingleStep(24)
+        self._scroll = SmoothScrollDelegate(self)
+        thumbs.ready.connect(lambda _path: self.viewport().update())
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        total_w = self.width()
-        total_h = self.height()
-        hh = self.HEADER_H
-        rw = self.ROW_NUM_W
-        dark = isDarkTheme()
-        bg_col = QColor("#2b2b2b") if dark else QColor("#f0f0f0")
-        painter.fillRect(self.rect(), bg_col)
+    # ── Content ───────────────────────────────────────────────────────────
+    def set_snapshot(self, snapshot):
+        """What the sheet already contains (see sheet_view), or None."""
+        self._snapshot = snapshot
+        self._cells_by_row, self._merge_at, self._occupied, self._pictures = {}, {}, set(), []
+        if snapshot is not None:
+            for cell in snapshot.cells:
+                self._cells_by_row.setdefault(cell.row, []).append(cell)
+                if cell.text:
+                    self._occupied.add((cell.row, cell.col))
+            for r1, c1, r2, c2 in snapshot.merges:
+                self._merge_at[(r1, c1)] = (r2, c2)
+            for pic in snapshot.pictures:
+                pm = QPixmap.fromImage(pil_to_qimage(pic.image)) if pic.image is not None else None
+                self._pictures.append((pic, pm))
+        self._origin = None             # show the start cell on the new sheet
 
-        total_images = sum(len(g["images"]) for g in self.groups)
-        if total_images == 0:
-            self._draw_headers(painter, total_w, total_h, hh, rw, 3, 5)
-            painter.end()
-            return
-
-        start_col_idx = self._col_to_idx(self.start_col)
-        content_rows = 0
-        for g in self.groups:
-            if self.use_groups:
-                content_rows += 1
-            content_rows += math.ceil(len(g["images"]) / self.cols) if g["images"] else 0
-            if self.use_groups:
-                content_rows += 1
-
-        show_cols = max(self.cols + start_col_idx, start_col_idx + self.cols + 1)
-        show_rows = max(content_rows + self.start_row, self.start_row + content_rows + 1)
-        self._draw_headers(painter, total_w, total_h, hh, rw, show_cols, show_rows)
-
-        grid_w = total_w - rw
-        grid_h = total_h - hh
-        cell_w = grid_w / show_cols if show_cols else grid_w
-        cell_h = grid_h / show_rows if show_rows else grid_h
-        aspect = (self.crop_ratio[0] / self.crop_ratio[1]) if self.crop_ratio else 4 / 3
-
-        current_row = self.start_row - 1
-        img_num = 0
-
-        title_col = QColor("#e8e8e8") if dark else QColor("#1a1a1a")
-        accent = themeColor()
-        for g in self.groups:
-            if self.use_groups:
-                hx = rw + start_col_idx * cell_w + 2
-                hy = hh + current_row * cell_h
-                painter.setPen(title_col)
-                painter.setFont(QFont("Arial", 7, QFont.Bold))
-                painter.drawText(int(hx), int(hy), int(cell_w * self.cols), int(cell_h),
-                                 Qt.AlignLeft | Qt.AlignVCenter, g["title"])
-                current_row += 1
-
-            img_rows = math.ceil(len(g["images"]) / self.cols) if g["images"] else 0
-            for r in range(img_rows):
-                for c in range(self.cols):
-                    idx = r * self.cols + c
-                    if idx >= len(g["images"]):
-                        break
-                    img_num += 1
-                    grid_col = start_col_idx + c
-                    grid_row = current_row + r
-                    cx = rw + grid_col * cell_w + 1
-                    cy = hh + grid_row * cell_h + 1
-                    cw = cell_w - 2
-                    ch = cell_h - 2
-                    img_aspect = aspect
-                    cell_aspect = cw / ch if ch > 0 else 1
-                    if img_aspect > cell_aspect:
-                        iw, ih = cw, cw / img_aspect
-                    else:
-                        ih, iw = ch, ch * img_aspect
-                    ix = cx + (cw - iw) / 2
-                    iy = cy + (ch - ih) / 2
-                    painter.fillRect(int(ix), int(iy), int(iw), int(ih), accent)
-                    painter.setPen(QColor("#fff"))
-                    painter.setFont(QFont("Arial", 7))
-                    painter.drawText(int(ix), int(iy), int(iw), int(ih), Qt.AlignCenter, str(img_num))
-
-            current_row += img_rows + (1 if self.use_groups else 0)
-
-        painter.end()
-
-    def _draw_headers(self, painter, total_w, total_h, hh, rw, show_cols, show_rows):
-        grid_w = total_w - rw
-        grid_h = total_h - hh
-        cell_w = grid_w / show_cols if show_cols else grid_w
-        cell_h = grid_h / show_rows if show_rows else grid_h
-        dark = isDarkTheme()
-        if dark:
-            head_bg = QColor("#3a3a3a")
-            corner_bg = QColor("#454545")
-            line_col = QColor("#555555")
-            divider_col = QColor("#777777")
-            text_col = QColor("#dcdcdc")
+    def set_plan(self, plan: SheetPlan | None, crop_ratio=None):
+        self._plan = plan
+        self._crop_ratio = crop_ratio
+        if plan is not None:
+            self._cols, self._rows = plan.axes(self._snapshot)
+        elif self._snapshot is not None:
+            self._cols = Axis(self._snapshot.default_col_px, self._snapshot.col_px_custom)
+            self._rows = Axis(self._snapshot.default_row_px, self._snapshot.row_px_custom)
         else:
-            head_bg = QColor("#e0e0e0")
-            corner_bg = QColor("#d0d0d0")
-            line_col = QColor("#c0c0c0")
-            divider_col = QColor("#999")
-            text_col = QColor("#333")
-        painter.fillRect(rw, 0, int(grid_w), hh, head_bg)
-        painter.fillRect(0, hh, rw, int(grid_h), head_bg)
-        painter.fillRect(0, 0, rw, hh, corner_bg)
-        painter.setPen(QPen(line_col, 1))
-        for c in range(show_cols + 1):
-            x = int(rw + c * cell_w)
-            painter.drawLine(x, 0, x, total_h)
-        for r in range(show_rows + 1):
-            y = int(hh + r * cell_h)
-            painter.drawLine(0, y, total_w, y)
-        painter.setPen(QPen(divider_col, 1))
-        painter.drawLine(0, hh, total_w, hh)
-        painter.drawLine(rw, 0, rw, total_h)
-        painter.setPen(text_col)
-        painter.setFont(QFont("Arial", 7))
-        for c in range(show_cols):
-            x = int(rw + c * cell_w)
-            letter = get_column_letter(c + 1)
-            painter.drawText(x, 0, int(cell_w), hh, Qt.AlignCenter, letter)
-        for r in range(show_rows):
-            y = int(hh + r * cell_h)
-            painter.drawText(0, y, rw, int(cell_h), Qt.AlignCenter, str(r + 1))
+            self._cols, self._rows = Axis(DEFAULT_COL_PX), Axis(DEFAULT_ROW_PX)
+        origin = (plan.start_col, plan.start_row) if plan else None
+        self._update_scroll_range()
+        if origin != self._origin and not self._keep_scroll:
+            self.scroll_to_start()
+        self._origin = origin
+        self._keep_scroll = False
+        self.viewport().update()
 
-    @staticmethod
-    def _col_to_idx(col_str):
-        col_str = col_str.upper().strip()
-        idx = 0
-        for ch in col_str:
-            if ch.isalpha():
-                idx = idx * 26 + (ord(ch) - ord('A'))
-        return idx
+    def scroll_to_start(self):
+        """Bring the start cell to the top-left, with a little of what is
+        before it still in view."""
+        if self._plan is None:
+            return
+        x = self._cols.offset(self._plan.start_col) - (0.5 * self._cols.default
+                                                       if self._plan.start_col > 1 else 0)
+        y = self._rows.offset(self._plan.start_row) - (1.5 * self._rows.default
+                                                       if self._plan.start_row > 1 else 0)
+        self.horizontalScrollBar().setValue(int(max(0, x) * self._zoom))
+        self.verticalScrollBar().setValue(int(max(0, y) * self._zoom))
+
+    def zoom(self) -> float:
+        return self._zoom
+
+    def step_zoom(self, direction: int):
+        nearest = min(range(len(ZOOM_STEPS)), key=lambda i: abs(ZOOM_STEPS[i] - self._zoom))
+        index = max(0, min(len(ZOOM_STEPS) - 1, nearest + direction))
+        if ZOOM_STEPS[index] != self._zoom:
+            centre_x = (self.horizontalScrollBar().value() + self.viewport().width() / 2) / self._zoom
+            centre_y = (self.verticalScrollBar().value() + self.viewport().height() / 2) / self._zoom
+            self._zoom = ZOOM_STEPS[index]
+            self._update_scroll_range()
+            self.horizontalScrollBar().setValue(int(centre_x * self._zoom - self.viewport().width() / 2))
+            self.verticalScrollBar().setValue(int(centre_y * self._zoom - self.viewport().height() / 2))
+            self.viewport().update()
+            self.zoom_changed.emit(self._zoom)
+
+    # ── Geometry (sheet px, from A1) ──────────────────────────────────────
+    def _photo_sheet_rect(self, place) -> tuple[float, float, float, float]:
+        return (self._cols.offset(place.col) + place.x_off,
+                self._rows.offset(place.row) + place.y_off, place.w, place.h)
+
+    def _picture_sheet_rect(self, pic) -> tuple[float, float, float, float]:
+        x = self._cols.offset(pic.col) + pic.x_off
+        y = self._rows.offset(pic.row) + pic.y_off
+        if pic.w is not None:
+            return x, y, pic.w, pic.h
+        col, row, x_off, y_off = pic.to
+        return x, y, self._cols.offset(col) + x_off - x, self._rows.offset(row) + y_off - y
+
+    def _content_size(self) -> tuple[float, float]:
+        w = h = 0.0
+        if self._plan is not None:
+            for place in self._plan.images:
+                x, y, pw, ph = self._photo_sheet_rect(place)
+                w, h = max(w, x + pw), max(h, y + ph)
+            w = max(w, self._cols.offset(self._plan.start_col + 1))
+            h = max(h, self._rows.offset(self._plan.end_row))
+        if self._snapshot is not None:
+            w = max(w, self._cols.offset(min(self._snapshot.max_col, 200) + 1))
+            h = max(h, self._rows.offset(min(self._snapshot.max_row, 5000) + 1))
+            for pic, _pm in self._pictures:
+                x, y, pw, ph = self._picture_sheet_rect(pic)
+                w, h = max(w, x + pw), max(h, y + ph)
+        # some empty sheet after the last thing on it
+        return (w + 3 * self._cols.default) * self._zoom, (h + 6 * self._rows.default) * self._zoom
+
+    def _update_scroll_range(self):
+        w, h = self._content_size()
+        view = self.viewport().size()
+        page_w = max(1, view.width() - self.ROW_NUM_W)
+        page_h = max(1, view.height() - self.HEADER_H)
+        self.horizontalScrollBar().setPageStep(page_w)
+        self.verticalScrollBar().setPageStep(page_h)
+        self.horizontalScrollBar().setRange(0, max(0, int(w - page_w)))
+        self.verticalScrollBar().setRange(0, max(0, int(h - page_h)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_scroll_range()
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier:
+            self.step_zoom(1 if event.angleDelta().y() > 0 else -1)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def _visible(self, axis: Axis, scroll: float, length: float, limit: int):
+        """(index, start in view px, size in view px) of what is in view."""
+        z = self._zoom
+        index = axis.index_at(scroll / z)
+        pos = axis.offset(index) * z - scroll
+        out = []
+        while pos < length and index <= limit and len(out) < 3000:
+            size = axis.size(index) * z
+            out.append((index, pos, size))
+            pos += size
+            index += 1
+        return out
+
+    def _cell_at(self, pos) -> tuple[int, int]:
+        """(column, row) under a point of the viewport."""
+        x = (pos.x() - self.ROW_NUM_W + self.horizontalScrollBar().value()) / self._zoom
+        y = (pos.y() - self.HEADER_H + self.verticalScrollBar().value()) / self._zoom
+        return self._cols.index_at(max(0.0, x)), self._rows.index_at(max(0.0, y))
+
+    # ── Dragging the new photos ───────────────────────────────────────────
+    def _photo_at(self, pos):
+        for place, rect in reversed(self._photo_rects):
+            if rect.contains(QPointF(pos)):
+                return place
+        return None
+
+    def mousePressEvent(self, event):
+        place = self._photo_at(event.pos()) if event.button() == Qt.LeftButton else None
+        if place is None or self._plan is None:
+            return super().mousePressEvent(event)
+        self._drag = {"place": place, "from": event.pos(), "cell": self._cell_at(event.pos()),
+                      "active": False, "target": None, "start": None}
+        self.viewport().setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        drag = self._drag
+        if drag is None:
+            over = self._photo_at(event.pos()) is not None
+            self.viewport().setCursor(Qt.OpenHandCursor if over else Qt.ArrowCursor)
+            return super().mouseMoveEvent(event)
+        if not drag["active"] and (event.pos() - drag["from"]).manhattanLength() < 6:
+            return
+        drag["active"] = True
+        other = self._photo_at(event.pos())
+        if other is not None and other.path != drag["place"].path:
+            drag["target"], drag["start"] = other, None
+        else:
+            col, row = self._cell_at(event.pos())
+            from_col, from_row = drag["cell"]
+            drag["target"] = None
+            drag["start"] = (min(MAX_COL, max(1, self._plan.start_col + col - from_col)),
+                             min(MAX_ROW, max(1, self._plan.start_row + row - from_row)))
+        self.viewport().update()
+
+    def mouseReleaseEvent(self, event):
+        drag, self._drag = self._drag, None
+        if drag is None:
+            return super().mouseReleaseEvent(event)
+        self.viewport().setCursor(Qt.OpenHandCursor)
+        self.viewport().update()
+        if not drag["active"]:
+            return
+        if drag["target"] is not None:
+            self._keep_scroll = True
+            self.photos_swapped.emit(drag["place"].path, drag["target"].path)
+        elif drag["start"] and drag["start"] != (self._plan.start_col, self._plan.start_row):
+            self._keep_scroll = True        # the user is looking at where they dropped it
+            self.start_cell_dragged.emit(*drag["start"])
+
+    # ── Painting ──────────────────────────────────────────────────────────
+    def paintEvent(self, _event):
+        p = QPainter(self.viewport())
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        dark = isDarkTheme()
+        sheet_bg = QColor("#1f1f1f") if dark else QColor("#ffffff")
+        head_bg = QColor("#333333") if dark else QColor("#ececec")
+        corner_bg = QColor("#3d3d3d") if dark else QColor("#dddddd")
+        line_col = QColor("#3a3a3a") if dark else QColor("#dcdcdc")
+        divider_col = QColor("#666666") if dark else QColor("#a8a8a8")
+        text_col = QColor("#e4e4e4") if dark else QColor("#222222")
+        link_col = QColor("#6cb6ff") if dark else QColor("#0563c1")
+        border_col = QColor("#bdbdbd") if dark else QColor("#404040")
+        accent = themeColor()
+
+        view = self.viewport().rect()
+        rw, hh, z = self.ROW_NUM_W, self.HEADER_H, self._zoom
+        sx, sy = self.horizontalScrollBar().value(), self.verticalScrollBar().value()
+        p.fillRect(view, sheet_bg)
+        cols = self._visible(self._cols, sx, view.width() - rw, MAX_COL)
+        rows = self._visible(self._rows, sy, view.height() - hh, MAX_ROW)
+
+        def on_screen(x, y, w, h) -> QRectF:        # sheet px → sheet-area px
+            return QRectF(x * z - sx, y * z - sy, w * z, h * z)
+
+        plan, snap = self._plan, self._snapshot
+        area = QRectF(0, 0, view.width() - rw, view.height() - hh)
+        p.save()
+        p.setClipRect(rw, hh, view.width() - rw, view.height() - hh)
+        p.translate(rw, hh)
+
+        p.setPen(QPen(line_col, 1))
+        for _c, x, w in cols:
+            p.drawLine(int(x + w), 0, int(x + w), view.height())
+        for _r, y, h in rows:
+            p.drawLine(0, int(y + h), view.width(), int(y + h))
+
+        # ── what the sheet already has ──
+        if snap is not None:
+            def cell_rect(cell) -> QRectF | None:
+                r2, c2 = self._merge_at.get((cell.row, cell.col), (cell.row, cell.col))
+                x, y = self._cols.offset(cell.col), self._rows.offset(cell.row)
+                rect = on_screen(x, y, self._cols.offset(c2 + 1) - x, self._rows.offset(r2 + 1) - y)
+                return rect if rect.intersects(area) and rect.width() > 0 and rect.height() > 0 else None
+
+            shown = []
+            first_row, last_row = (rows[0][0], rows[-1][0]) if rows else (1, 0)
+            for (r1, _c1), (r2, _c2) in self._merge_at.items():     # merges that start above
+                if r1 < first_row <= r2:
+                    first_row = r1
+            for row in range(first_row, last_row + 1):
+                for cell in self._cells_by_row.get(row, ()):
+                    rect = cell_rect(cell)
+                    if rect is not None:
+                        shown.append((cell, rect))
+            for cell, rect in shown:
+                if cell.fill is not None:
+                    p.fillRect(rect.adjusted(0, 0, 1, 1), QColor(*cell.fill))
+            p.setPen(QPen(border_col, 1))
+            for cell, rect in shown:
+                left, top, right, bottom = cell.borders
+                if left:
+                    p.drawLine(rect.topLeft(), rect.bottomLeft())
+                if top:
+                    p.drawLine(rect.topLeft(), rect.topRight())
+                if right:
+                    p.drawLine(rect.topRight(), rect.bottomRight())
+                if bottom:
+                    p.drawLine(rect.bottomLeft(), rect.bottomRight())
+            font = QFont(self.font())
+            # Excel's own font where it is installed, so text takes the width it has there
+            font.setFamilies(["Calibri", "Carlito", "Arial", "Helvetica Neue"])
+            for cell, rect in shown:
+                size = cell.size * 4 / 3 * z
+                if not cell.text or size < 5:
+                    continue
+                font.setPixelSize(max(6, int(size)))
+                font.setBold(cell.bold)
+                font.setItalic(cell.italic)
+                font.setUnderline(cell.underline)
+                p.setFont(font)
+                clip = QRectF(rect)
+                if cell.align == "left" and (cell.row, cell.col) not in self._merge_at:
+                    col = cell.col + 1      # text runs over the empty cells to its right
+                    while col <= cell.col + 12 and (cell.row, col) not in self._occupied:
+                        clip.setRight(clip.right() + self._cols.size(col) * z)
+                        col += 1
+                if cell.color is not None:
+                    p.setPen(QColor(*cell.color))
+                else:
+                    p.setPen(QColor("#222222") if cell.fill is not None and sum(cell.fill) > 380
+                             else text_col)
+                flags = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter,
+                         "right": Qt.AlignRight}[cell.align] | Qt.AlignVCenter
+                p.save()
+                p.setClipRect(clip.intersected(area))
+                p.drawText(clip.adjusted(3, 0, -3, 0) if cell.align != "center" else rect, flags, cell.text)
+                p.restore()
+            for pic, pm in self._pictures:
+                rect = on_screen(*self._picture_sheet_rect(pic))
+                if not rect.intersects(area):
+                    continue
+                if pm is not None:
+                    p.drawPixmap(rect, pm, QRectF(pm.rect()))
+                else:
+                    p.fillRect(rect, QColor(128, 128, 128, 90))
+                p.setPen(QPen(divider_col, 1))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(rect)
+
+        # ── the new photos ──
+        self._photo_rects = []
+        if plan is not None:
+            font = QFont(self.font())
+            for cell in plan.texts:
+                h = self._rows.size(cell.row) * z
+                if h <= 0:
+                    continue
+                x, y = self._cols.offset(cell.col) * z - sx, self._rows.offset(cell.row) * z - sy
+                font.setPixelSize(max(8, int((12 if cell.kind == "header" else 11) * 1.25 * z)))
+                font.setBold(cell.kind in ("header", "toc_title"))
+                font.setUnderline(cell.kind == "toc_link")
+                font.setItalic(False)
+                p.setFont(font)
+                p.setPen(link_col if cell.kind == "toc_link" else text_col)
+                p.drawText(QRectF(x + 3, y, 4000, h), Qt.AlignLeft | Qt.AlignVCenter, cell.text)
+
+            badge_font = QFont(self.font())
+            badge_font.setPixelSize(10)
+            badge_font.setBold(True)
+            drag = self._drag if self._drag and self._drag["active"] else None
+            for place in plan.images:
+                rect = on_screen(*self._photo_sheet_rect(place))
+                self._photo_rects.append((place, rect.translated(rw, hh)))
+                if not rect.intersects(area):
+                    continue
+                moving = drag is not None and (drag["start"] is not None
+                                               or drag["place"].path == place.path)
+                p.setOpacity(0.35 if moving else 1.0)
+                pm = self._thumbs.pixmap(place.path)
+                if pm is not None and not pm.isNull():
+                    l, t, r, b = crop_box(pm.width(), pm.height(), self._crop_ratio)
+                    p.drawPixmap(rect, pm, QRectF(l, t, r - l, b - t))
+                else:
+                    p.fillRect(rect, QColor(accent.red(), accent.green(), accent.blue(), 110))
+                p.setOpacity(1.0)
+                target = drag is not None and drag["target"] is not None \
+                    and drag["target"].path == place.path
+                p.setPen(QPen(accent, 3 if target else 1.5))
+                p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 70) if target
+                           else Qt.NoBrush)
+                p.drawRect(rect)
+                label = str(place.index)
+                p.setFont(badge_font)
+                bw = max(18, p.fontMetrics().horizontalAdvance(label) + 8)
+                badge = QRectF(rect.left() + 3, rect.top() + 3, bw, 16)
+                if rect.width() > bw + 6 and rect.height() > 22:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(0, 0, 0, 150))
+                    p.drawRoundedRect(badge, 3, 3)
+                    p.setPen(QColor("#ffffff"))
+                    p.drawText(badge, Qt.AlignCenter, label)
+
+            if drag is not None and drag["start"] is not None:
+                # where the block lands: every photo shifted by whole cells
+                col, row = drag["start"]
+                dx = (self._cols.offset(col) - self._cols.offset(plan.start_col)) * z
+                dy = (self._rows.offset(row) - self._rows.offset(plan.start_row)) * z
+                pen = QPen(accent, 2, Qt.DashLine)
+                p.setPen(pen)
+                p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 45))
+                for place in plan.images:
+                    p.drawRect(on_screen(*self._photo_sheet_rect(place)).translated(dx, dy))
+                cell = on_screen(self._cols.offset(col), self._rows.offset(row),
+                                 self._cols.size(col), self._rows.size(row))
+                p.setPen(QPen(accent, 2))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(cell)
+                tag = f"{get_column_letter(col)}{row}"
+                p.setFont(badge_font)
+                tw = p.fontMetrics().horizontalAdvance(tag) + 10
+                tag_rect = QRectF(cell.left(), max(0.0, cell.top() - 18), tw, 17)
+                p.setPen(Qt.NoPen)
+                p.setBrush(accent)
+                p.drawRoundedRect(tag_rect, 3, 3)
+                p.setPen(QColor("#000000") if accent.lightness() > 140 else QColor("#ffffff"))
+                p.drawText(tag_rect, Qt.AlignCenter, tag)
+        p.restore()
+
+        # ── pinned headers ──
+        start = (plan.start_col, plan.start_row) if plan is not None else (0, 0)
+        if self._drag and self._drag["active"] and self._drag["start"]:
+            start = self._drag["start"]
+        p.fillRect(rw, 0, view.width() - rw, hh, head_bg)
+        p.fillRect(0, hh, rw, view.height() - hh, head_bg)
+        head_font = QFont(self.font())
+        head_font.setPixelSize(10)
+        p.setFont(head_font)
+        mark = QColor(accent.red(), accent.green(), accent.blue(), 90)
+        p.setClipRect(rw, 0, view.width() - rw, hh)
+        for c, x, w in cols:
+            if c == start[0]:
+                p.fillRect(QRectF(rw + x, 0, w, hh), mark)
+            p.setPen(QPen(line_col, 1))
+            p.drawLine(int(rw + x + w), 0, int(rw + x + w), hh)
+            if w >= 14:
+                p.setPen(text_col)
+                p.drawText(QRectF(rw + x, 0, w, hh), Qt.AlignCenter, get_column_letter(c))
+        p.setClipRect(0, hh, rw, view.height() - hh)
+        for r, y, h in rows:
+            if h <= 0:
+                continue
+            if r == start[1]:
+                p.fillRect(QRectF(0, hh + y, rw, h), mark)
+            p.setPen(QPen(line_col, 1))
+            p.drawLine(0, int(hh + y + h), rw, int(hh + y + h))
+            if h >= 9:
+                p.setPen(text_col)
+                p.drawText(QRectF(0, hh + y, rw - 4, h), Qt.AlignRight | Qt.AlignVCenter, str(r))
+        p.setClipping(False)
+        p.fillRect(0, 0, rw, hh, corner_bg)
+        p.setPen(QPen(divider_col, 1))
+        p.drawLine(0, hh, view.width(), hh)
+        p.drawLine(rw, 0, rw, view.height())
+        p.end()

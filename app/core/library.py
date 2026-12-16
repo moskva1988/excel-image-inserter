@@ -23,6 +23,7 @@ class ImageLibrary(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.groups: list[dict] = [{"title": DEFAULT_GROUP, "images": []}]
+        self.use_groups = False         # photos are shown and laid out in groups
 
     # ── Reading ───────────────────────────────────────────────────────────
     def paths(self) -> list[str]:
@@ -107,6 +108,16 @@ class ImageLibrary(QObject):
         self.changed.emit()
         return True
 
+    def swap(self, a: str, b: str) -> bool:
+        """Exchange the places of two photos (they may be in different groups)."""
+        ga, gb = self.group_of(a), self.group_of(b)
+        if ga < 0 or gb < 0 or a == b:
+            return False
+        ia, ib = self.groups[ga]["images"].index(a), self.groups[gb]["images"].index(b)
+        self.groups[ga]["images"][ia], self.groups[gb]["images"][ib] = b, a
+        self.changed.emit()
+        return True
+
     def move_to_group(self, paths, dst: int) -> None:
         if not 0 <= dst < len(self.groups):
             return
@@ -145,6 +156,17 @@ class ImageLibrary(QObject):
         self.groups[index], self.groups[j] = self.groups[j], self.groups[index]
         self.changed.emit()
         return True
+
+    def set_use_groups(self, on: bool) -> None:
+        """Turn grouping on or off for every tab. Turning it off puts all
+        photos back into one group."""
+        on = bool(on)
+        if on == self.use_groups:
+            return
+        self.use_groups = on
+        if not on and len(self.groups) > 1:
+            self.groups = [{"title": "All images", "images": self.paths()}]
+        self.changed.emit()
 
     def flatten(self, title: str = "All images") -> None:
         if len(self.groups) == 1:
