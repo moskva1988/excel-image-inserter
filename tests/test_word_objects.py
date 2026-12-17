@@ -112,14 +112,26 @@ def test_photo_of_a_chosen_width(form, photos):
 
 
 @needs_engine
-def test_a_row_with_no_height_of_its_own_takes_the_photo_by_its_width(form, photos):
-    cells, _before = empty_page(form)
-    assert cells[(0, 4, 2)].rect[3] < 30                               # one empty line tall
+def test_a_low_cell_is_kept_too_and_the_photo_comes_out_small(form, photos):
+    """One line tall, or nearly full of text: "Fit cell" still means the cell
+    stays as it is. The photo is small then; a size is given to it by hand."""
+    cells, before = empty_page(form)
+    assert cells[(0, 4, 2)].rect[3] < 30                               # an empty row, one line tall
     _params, shown, plan = build_and_draw(base(form, placements=[
-        place(cells, (0, 4, 2), photos[0], size="cell")]))
-    assert plan.in_cells[0]["limited"] is False
-    _page, (_x, _y, w, _h) = shown.cell_photos[(0, 4, 2)]
-    assert w > cells[(0, 4, 2)].rect[2] - 14
+        place(cells, (0, 4, 2), photos[0], size="cell"),
+        place(cells, (0, 0, 1), photos[2], size="cell")]))             # the heading row, under its text
+    assert all(item["limited"] for item in plan.in_cells)
+    after = shown.cell_heights()
+    assert after[(0, 4, 2)] == pytest.approx(before[(0, 4, 2)], abs=1.0)
+    assert after[(0, 0, 1)] == pytest.approx(before[(0, 0, 1)], abs=1.0)
+    # under the text there is no line to give: that photo lies over the cell, and says so
+    how = {tuple(item["key"]): (item["wrap"], item["no_room"]) for item in plan.in_cells}
+    assert how == {(0, 4, 2): ("inline", False), (0, 0, 1): ("front", True)}
+    _page, (_x, y, _w, h) = shown.cell_photos[(0, 0, 1)]
+    cx, cy, cw, ch = cells[(0, 0, 1)].rect
+    assert cy - 1 <= y and y + h <= cy + ch + 1
+    _page, (_x, _y, w, h) = shown.cell_photos[(0, 4, 2)]
+    assert 10 <= h <= cells[(0, 4, 2)].rect[3] and w < 40
 
 
 @needs_engine
@@ -683,3 +695,33 @@ def test_each_photo_is_turned_aligned_and_sized_by_itself(page, photos):
     page.settle()
     x, _y, w, _h = view._cell_photos[(0, 1, 2)]["rect"]
     assert cell.rect[0] + cell.rect[2] - (x + w) < 8
+
+
+def test_a_cell_with_no_room_is_said_so_on_the_bar(page, photos):
+    view, tab, bar = page.view, page.tab, page.view.bar
+    key = (0, 0, 1)                                                     # the heading row: one line, full of text
+    cell = next(c for c in view._cells if c.key == key)
+    before = tab._cell_h[key]
+
+    def height():
+        return sum(c.rect[3] for c in view._cells if c.key == key)
+
+    view._land([photos[0]], view._target(page.at(cell.page, cell.rect)))
+    page.settle()
+    assert height() == pytest.approx(before, abs=1.0)
+    assert bar.button("wrap", "front").isChecked() and not bar.lbl_note.isHidden()
+    assert bar.button("size", "cell").isChecked() and tab._placements[key]["wrap"] == "inline"
+
+    bar.spin_w.setValue(1.0)                                            # resized: it stays over the cell
+    page.settle()
+    assert tab._placements[key]["wrap"] == "front" and height() == pytest.approx(before, abs=1.0)
+    assert tab._cell_defaults["wrap"] == "inline"                       # not what was chosen for the next ones
+
+    bar.button("wrap", "inline").click()                                # asked for a line of its own
+    page.settle()
+    assert height() > before + 10 and bar.lbl_note.isHidden()
+
+    bar.button("size", "cell").click()
+    bar.button("size", "width").click()
+    page.settle()
+    assert height() > before + 10 and bar.lbl_note.isHidden()

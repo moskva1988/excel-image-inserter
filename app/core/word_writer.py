@@ -156,6 +156,7 @@ def weight_in_file(path, px: int | None, crop=None) -> int:
 
 CELL_SIDE_MARGIN = 5.4          # Word's default left and right padding of a table cell, pt
 SIZES = ("cell", "width", "custom")     # how a photo in a cell gets its size
+MIN_IN_CELL = 12.0                      # a photo fitted to its cell is not made lower than this, pt
 WRAPS = ("inline", "front")             # in line with the text, or floating in front of it
 
 
@@ -179,6 +180,16 @@ def _cell_margins(table, cell) -> tuple[float, float, float, float]:
     return out["left"], out["top"], out["right"], out["bottom"]
 
 
+def _no_room(table, row: int, col: int, place: dict) -> bool:
+    """A photo to "fit" a cell that has not even a low line left for it: under
+    the text it would make the cell taller, so it has to lie over the cell."""
+    if place.get("size") in ("width", "custom") or place.get("wrap") == "front" or not place.get("cell_h"):
+        return False
+    _left, top, _right, bottom = _cell_margins(table, table.cell(row, col))
+    taken = float(place.get("used") or 0.0) or top
+    return taken + bottom + MIN_IN_CELL + float(place.get("trim") or 0.0) > float(place["cell_h"]) + 0.5
+
+
 def _size_in_cell(table, row: int, col: int, img_w: int, img_h: int, usable_w: float,
                   place: dict) -> tuple[float, float, bool, tuple | None]:
     """Size of a photo put into an existing table cell, whether its height was
@@ -186,12 +197,12 @@ def _size_in_cell(table, row: int, col: int, img_w: int, img_h: int, usable_w: f
 
     ``place["size"]``:
       "cell"   — inside the cell as it stands, so the cell does not grow: as
-                 wide as the cell and no taller than the room it has. The room
+                 wide as the cell and no taller than the room it has (when
+                 there is none, the photo lies over the cell: see _no_room). The room
                  is the cell's height on the drawn page ("cell_h") less the
                  text already there ("used"); without a drawn page, the height
-                 the file gives the row. A cell with no height of its own (an
-                 empty row) has no room to keep to: a photo in the line takes
-                 the width, one in front of the text stays as small as the cell.
+                 the file gives the row. In a low cell the photo comes out
+                 small: the cell is kept, not the size of the photo.
       "width"  — as wide as the cell; the row grows as tall as the photo.
       "custom" — "width" points wide. With "ratio" False and a "height" the
                  photo gets exactly that width and height: it is cut at the
@@ -226,12 +237,14 @@ def _size_in_cell(table, row: int, col: int, img_w: int, img_h: int, usable_w: f
         if place.get("cell_h") and front:           # it lies over the cell: the cell's own box, however small
             max_h = max(12.0, float(place["cell_h"]) - 4.0)
         elif place.get("cell_h"):
-            max_h = float(place["cell_h"]) - float(place.get("used") or 0.0) - top - bottom - 4.0 \
-                - float(place.get("trim") or 0.0)
+            # the room the cell has, however little: "fit" means the cell stays as it is.
+            # A photo that comes out too small for one's liking is given a size by hand.
+            max_h = max(MIN_IN_CELL, float(place["cell_h"]) - float(place.get("used") or 0.0)
+                        - top - bottom - 4.0 - float(place.get("trim") or 0.0))
         elif fixed is not None:
             max_h = fixed - 5.0
-        if max_h is not None and max_h < 24.0 and not front:    # no room of its own to keep to
-            max_h = None
+            if max_h < 24.0:                        # the file says too little to go by
+                max_h = None
         limited = max_h is not None
     if max_h is None and exact and not front:       # a row of exact height would cut the photo off
         max_h = max(20.0, fixed - 5.0)
@@ -274,7 +287,9 @@ def place_in_cells(doc, placements, p: dict, usable_w: float, on_photo=None, tab
     stands across its cell). ``p`` are the document's settings (how large a
     photo is stored, how it is turned). Places that no longer exist are
     skipped. Returns what was
-    placed: [{"key": (n, r, c), "w", "h", "wrap", "limited"}]."""
+    placed: [{"key": (n, r, c), "w", "h", "wrap", "limited", "no_room"}], where
+    "wrap" is how it went in: "front" also when there was no room for it in
+    the line ("no_room")."""
     tables = doc.tables if tables is None else tables      # as counted before anything was taken away
     done = []
     for place in placements or ():
@@ -290,6 +305,9 @@ def place_in_cells(doc, placements, p: dict, usable_w: float, on_photo=None, tab
             img_w, img_h = size_of(p, place["path"])
         except Exception:
             continue
+        crowded = _no_room(table, r, c, place)
+        if crowded:
+            place = dict(place, wrap="front")
         w, h, limited, crop = _size_in_cell(table, r, c, img_w, img_h, usable_w, place)
         stored = photo_buffer(place["path"], crop, px_in_file(p, place["path"]), turn_of(p, place["path"]))
         align = place.get("align") if place.get("align") in ALIGN else "center"
@@ -316,7 +334,7 @@ def place_in_cells(doc, placements, p: dict, usable_w: float, on_photo=None, tab
             _tiny_mark(paragraph)
             paragraph.add_run().add_picture(stored, width=Pt(w), height=Pt(h))
         done.append({"key": (t, r, c), "w": w, "h": h, "wrap": "front" if front else "inline",
-                     "limited": limited})
+                     "limited": limited, "no_room": crowded})
         if on_photo:
             on_photo(Path(place["path"]).name)
     return done

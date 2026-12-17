@@ -61,6 +61,19 @@ def weight_text(size) -> str:
     return f"{size / 1024 / 1024:.1f} MB"
 
 
+class _QuietSpin(QDoubleSpinBox):
+    """A number field the mouse wheel does not turn: the wheel scrolls the
+    page, and a size must not change because the pointer happened to be here."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _QuietCombo(QComboBox):
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class SelectionBar(QFrame):
     """What is selected on the page, shown beside it: how it is placed, how
     large it stands on the page (centimetres, to type in) and how much it
@@ -93,7 +106,7 @@ class SelectionBar(QFrame):
 
         self.lbl_size = QLabel("Size")
         facts.addWidget(self.lbl_size)
-        self.spin_w, self.spin_h = QDoubleSpinBox(), QDoubleSpinBox()
+        self.spin_w, self.spin_h = _QuietSpin(), _QuietSpin()
         for spin, name, tip in ((self.spin_w, "w_cm", "Width of the photo on the page, cm"),
                                 (self.spin_h, "h_cm", "Height of the photo on the page, cm")):
             spin.setRange(0.5, 60.0)
@@ -125,7 +138,7 @@ class SelectionBar(QFrame):
         facts.addWidget(line)
         facts.addSpacing(5)
         facts.addWidget(QLabel("In file"))
-        self.combo_px = QComboBox()
+        self.combo_px = _QuietCombo()
         for text, px in FILE_CHOICES:
             self.combo_px.addItem(text, px)
         self.combo_px.setToolTip("How large the photo is stored in the document: its longest side.\n"
@@ -204,6 +217,12 @@ class SelectionBar(QFrame):
         outer.addWidget(self.caption_row)
         self._caption = ""
         self.caption_row.hide()
+        # said when what the page shows is not what the buttons alone would give
+        self.lbl_note = QLabel("No room under the text, so the photo lies over the cell. "
+                               "“Fit width” makes the cell taller.")
+        self.lbl_note.setWordWrap(True)
+        outer.addWidget(self.lbl_note)
+        self.lbl_note.hide()
         self.refresh_theme()
         self.hide()
 
@@ -332,7 +351,7 @@ class SelectionBar(QFrame):
         self._buttons[("ask", "edit")].setToolTip(
             "Make all photos of this table yours to change — size, turn, place — where they stand"
             if whole_table else "Make it a photo you can change — size, turn, place — where it stands")
-        for row in (self.facts_row, self.look_row, self.caption_row):
+        for row in (self.facts_row, self.look_row, self.caption_row, self.lbl_note):
             row.hide()
         self.adjustSize()
         self.show()
@@ -341,6 +360,7 @@ class SelectionBar(QFrame):
         """Bar of a block of photos under a line of text."""
         for row in (self.facts_row, self.look_row):
             row.show()
+        self.lbl_note.hide()
         if self._shown != "block":
             self._clear()
             self._shown = "block"
@@ -380,13 +400,27 @@ class SelectionBar(QFrame):
             for value, text, tip in WRAP_CHOICES:
                 self._button("wrap", value, text, tip)
             self._lay.addStretch(1)
+        crowded = bool(photo.get("no_room"))
+        shown = dict(photo, wrap="front") if crowded else photo
         for (name, value), button in self._buttons.items():
-            button.setChecked(photo.get(name) == value)
+            button.setChecked(shown.get(name) == value)
+        self.lbl_note.setVisible(crowded)
         self.adjustSize()
         self.show()
 
     def wheelEvent(self, event):
         event.ignore()
+
+    # a click on its words or between its buttons stays here: passed on, it would
+    # reach the page under the bar and take the selection away
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        event.accept()
 
 
 class PagePreview(QAbstractScrollArea):
@@ -397,7 +431,8 @@ class PagePreview(QAbstractScrollArea):
     cell_photo_moved = pyqtSignal(tuple, tuple)     # from cell, to cell
     cell_photo_removed = pyqtSignal(tuple)
     cell_photo_changed = pyqtSignal(tuple, dict)    # cell, {"size" / "wrap" / "width"}
-    block_drop = pyqtSignal(list, int, int)         # paths, the paragraph they go under, position (-1: last)
+    # paths, the paragraph they go under, position (-1: last), the photo they go before ("" if none)
+    block_drop = pyqtSignal(list, int, int, str)
     block_photo_removed = pyqtSignal(str)
     block_changed = pyqtSignal(int, dict)           # paragraph, {"cols" / "width" / "captions" / "borders"}
     block_removed = pyqtSignal(int)
@@ -433,7 +468,10 @@ class PagePreview(QAbstractScrollArea):
         self._pending: list[tuple] = []         # sketched until the page is drawn again
         self._busy = False
         self._file_info: dict = {}              # photo -> {"px", "weight", "caption"}
+        self._sharp: tuple = (set(), 0.0)       # the pages drawn sharp, and at what resolution
+        self._expect = None                     # a size just given, shown until the page is drawn again
         self._existing: dict = {}               # picture the document had -> {"page", "rect", "group", ...}
+        self._bar_para = None                   # the block the bar was last about
         self.setFrameShape(QFrame.NoFrame)
         self.setMinimumHeight(160)
         self.setAcceptDrops(True)
@@ -449,6 +487,8 @@ class PagePreview(QAbstractScrollArea):
         self.bar.asked.connect(self._on_bar_asked)
         self.verticalScrollBar().valueChanged.connect(self._place_bar)
         self.horizontalScrollBar().valueChanged.connect(self._place_bar)
+        self.verticalScrollBar().valueChanged.connect(self._want_sharper)
+        self.horizontalScrollBar().valueChanged.connect(self._want_sharper)
         thumbs.ready.connect(lambda _path: self.viewport().update())
 
     # ── Content ───────────────────────────────────────────────────────────
@@ -482,7 +522,7 @@ class PagePreview(QAbstractScrollArea):
         self._blocks = dict(blocks or {})
         self._paragraphs = list(paragraphs)
         self._plan, self._plan_page, self._label = plan, plan_page, "Page"
-        self._pending, self._busy, self._hover = [], False, None
+        self._pending, self._busy, self._hover, self._expect = [], False, None, None
         sel = self._selected
         if sel is not None:                     # what was selected may be gone, or have moved
             if sel["kind"] == "cell" and sel["key"] not in self._cell_photos:
@@ -499,11 +539,33 @@ class PagePreview(QAbstractScrollArea):
         self._place_bar()
         self.viewport().update()
 
-    def set_images(self, images):
-        """The same pages drawn sharper."""
+    def settled(self):
+        """The page is drawn for what was asked last, though nothing on it
+        changed: what was sketched meanwhile goes, and so does the waiting."""
+        self._pending, self._expect = [], None
+        self.set_busy(False)
+        self._place_bar()
+
+    def set_images(self, images, sharp=None, dpi: float = 0.0):
+        """The same pages drawn anew: those in ``sharp`` at ``dpi``, the rest small."""
         if len(images) == len(self._sizes):
             self._images = list(images)
+            self._sharp = (set(range(len(images))) if sharp is None else set(sharp), dpi)
             self.viewport().update()
+
+    def visible_pages(self) -> set:
+        """Pages on the screen, and one on either side of them."""
+        view = QRectF(self.viewport().rect())
+        seen = {i for i, (w, h) in enumerate(self._sizes) if self._on_page(i, (0, 0, w, h)).intersects(view)}
+        if not seen:
+            return set(range(min(3, len(self._sizes))))
+        return {i for page in seen for i in (page - 1, page, page + 1) if 0 <= i < len(self._sizes)}
+
+    def _want_sharper(self, *_):
+        """Scrolled to pages that were drawn small: ask for them."""
+        sharp, dpi = self._sharp
+        if self._sizes and (not self.visible_pages() <= sharp or abs(dpi - self.wanted_dpi()) > 1):
+            self.scale_changed.emit()
 
     def set_file_info(self, info: dict):
         """{photo: {"px": stored size in pixels or 0, "weight": its bytes in the
@@ -542,9 +604,21 @@ class PagePreview(QAbstractScrollArea):
         nearest = min(range(len(ZOOM_STEPS)), key=lambda i: abs(ZOOM_STEPS[i] - self._zoom))
         index = max(0, min(len(ZOOM_STEPS) - 1, nearest + direction))
         if ZOOM_STEPS[index] != self._zoom:
+            # the point in the middle of the view stays there: one zooms into what one looks at
+            middle = QPointF(self.viewport().rect().center())
+            spot = None
+            if self._sizes:
+                page = min(range(len(self._sizes)), key=lambda i: self._away(i, middle))
+                k, origin = self._scale(), self._on_page(page, (0, 0, 0, 0))
+                spot = (page, (middle.x() - origin.left()) / k, (middle.y() - origin.top()) / k)
             self._zoom = ZOOM_STEPS[index]
             self._update_scroll_range()
-            self.verticalScrollBar().setValue(0)
+            if spot is not None:
+                page, x, y = spot
+                now = self._on_page(page, (x, y, 0, 0))
+                for bar, by in ((self.horizontalScrollBar(), now.left() - middle.x()),
+                                (self.verticalScrollBar(), now.top() - middle.y())):
+                    bar.setValue(int(round(bar.value() + by)))
             self._place_bar()
             self.viewport().update()
             self.zoom_changed.emit(self._zoom)
@@ -632,6 +706,13 @@ class PagePreview(QAbstractScrollArea):
         return ((rect.left() - origin.left()) / k, (rect.top() - origin.top()) / k,
                 rect.width() / k, rect.height() / k)
 
+    def _away(self, page: int, point: QPointF) -> float:
+        """How far a point of the view is from a page, view px (0: on it)."""
+        w, h = self._sizes[page]
+        sheet = self._on_page(page, (0, 0, w, h))
+        return max(sheet.left() - point.x(), point.x() - sheet.right(), 0.0) + \
+            max(sheet.top() - point.y(), point.y() - sheet.bottom(), 0.0)
+
     def _page_at(self, pos):
         point = QPointF(pos)
         return next((i for i, (w, h) in enumerate(self._sizes)
@@ -689,13 +770,22 @@ class PagePreview(QAbstractScrollArea):
         self.viewport().update()
 
     def _cross(self, item) -> QRectF:
+        """The cross that takes a photo out: inside its top right corner, clear
+        of the corner itself — that is where one pulls to change the size."""
         rect = self._on_page(item["page"], item["rect"])
-        return QRectF(rect.right() - CROSS * 0.62, rect.top() - CROSS * 0.38, CROSS, CROSS)
+        if rect.width() >= 4 * CROSS and rect.height() >= 3 * CROSS:
+            return QRectF(rect.right() - CROSS - 8.0, rect.top() + 8.0, CROSS, CROSS)
+        # a small photo: beside it, or the cross would cover what one grabs to drag it
+        return QRectF(rect.right() + HANDLE / 2 + 3.0, rect.top() - CROSS / 2, CROSS, CROSS)
+
+    def _reach(self, item) -> QRectF:
+        """The photo together with its cross: while the pointer is in here the cross stays."""
+        return self._on_page(item["page"], item["rect"]).united(self._cross(item)).adjusted(-4, -4, 4, 4)
 
     def _handles(self, item) -> list[tuple]:
-        """(corner name, square) for three corners; the top-right one is the cross's."""
+        """(corner name, square) for the four corners."""
         r = self._on_page(item["page"], item["rect"])
-        spots = {"tl": r.topLeft(), "bl": r.bottomLeft(), "br": r.bottomRight()}
+        spots = {"tl": r.topLeft(), "tr": r.topRight(), "bl": r.bottomLeft(), "br": r.bottomRight()}
         return [(name, QRectF(pt.x() - HANDLE / 2, pt.y() - HANDLE / 2, HANDLE, HANDLE))
                 for name, pt in spots.items()]
 
@@ -799,12 +889,22 @@ class PagePreview(QAbstractScrollArea):
 
     def _place_bar(self, *_):
         sel = self._selected
+        para = sel["para"] if sel is not None and sel["kind"] == "block" else None
+        if para != self._bar_para:              # "All photos" was meant for that block only
+            self._bar_para = para
+            self.bar.btn_all.setChecked(False)
+        if self._resize is not None or (self._drag is not None and self._drag["active"]):
+            self.bar.hide()                     # it would cover where the photo is going
+            return
         anchor = None
         if sel is not None and sel["kind"] == "block" and sel["para"] in self._blocks:
             block = self._blocks[sel["para"]]
             frames = [self._on_page(page, rect) for page, rect in block["frames"]]
             view = QRectF(self.viewport().rect())
             anchor = next((f for f in frames if f.intersects(view)), frames[0] if frames else None)
+            chosen = self._selected_item()
+            if chosen is not None:              # one photo of it: the block may go over two pages
+                anchor = self._on_page(chosen["page"], chosen["rect"])
             if anchor is not None:
                 self.bar.show_block(block)
         elif sel is not None and sel["kind"] == "cell" and sel["key"] in self._cell_photos:
@@ -831,7 +931,10 @@ class PagePreview(QAbstractScrollArea):
                     weight = sum(known) if all(v is not None for v in known) else None
                 elif block.get("captions"):
                     caption = info.get("caption") or ""
-            self.bar.set_facts(subject["rect"][2], subject["rect"][3], info.get("px", 1600), weight,
+            width, height = subject["rect"][2], subject["rect"][3]
+            if self._expect is not None and self._expect["sel"] == sel:
+                width, height = self._expect["size"]        # just given: the page follows in a moment
+            self.bar.set_facts(width, height, info.get("px", 1600), weight,
                                whole, self._keeps_ratio(sel), caption, self._setting(sel, "align", "center"),
                                sel["kind"] == "block" and not whole and len(block["photos"]) > 1)
         size = self.bar.sizeHint()
@@ -860,8 +963,40 @@ class PagePreview(QAbstractScrollArea):
         """Whether a change goes to every photo of the selected block."""
         return sel["kind"] == "block" and (not sel.get("path") or self.bar.for_all())
 
+    def _remember(self, sel, change: dict, for_all: bool):
+        """Take a change into what the page knows about its photos at once.
+        The page itself is drawn again a moment later; until then the bar
+        must show what was just chosen, not what it was before."""
+        shown = ("size", "wrap", "ratio", "align", "cols", "captions", "borders")
+        news = {name: value for name, value in change.items() if name in shown}
+        if sel["kind"] == "cell":
+            photo = self._cell_photos.get(sel["key"], {})
+            photo.update(news)
+            if news.get("size") in ("width", "custom") or news.get("wrap") == "front":
+                photo["no_room"] = False
+        else:
+            block = self._blocks.get(sel["para"])
+            if block is None:
+                return
+            if for_all:
+                block.update(news)
+                for single in (block.get("own") or {}).values():
+                    for name in news:
+                        single.pop(name, None)
+            else:
+                block.setdefault("own", {}).setdefault(sel["path"], {}).update(news)
+        if change.get("width"):
+            subject = self._subject()
+            if subject is not None:
+                _x, _y, w, h = subject["rect"]
+                height = change.get("height") or change["width"] * h / max(1.0, w)
+                self._expect = {"sel": dict(sel), "size": (change["width"], height)}
+
     def _apply(self, sel, change: dict):
         """Send a change of size, ratio or alignment where it belongs."""
+        whole = sel["kind"] == "block" and (self._for_all(sel) or bool(set(change) & {"cols", "captions", "borders"}))
+        self._remember(sel, change, whole)
+        self._place_bar()
         if sel["kind"] == "cell":
             self.cell_photo_changed.emit(sel["key"], change)
         elif self._for_all(sel) or set(change) & {"cols", "captions", "borders"}:
@@ -943,6 +1078,17 @@ class PagePreview(QAbstractScrollArea):
             self.viewport().update()
             self.block_removed.emit(sel["para"])
 
+    def _forget(self, item):
+        """A photo leaves its place on the page at once: veiled until the page
+        is drawn again, it must not be grabbed, moved or taken out a second time."""
+        if item["kind"] == "cell":
+            self._cell_photos.pop(item["key"], None)
+        elif item["kind"] == "own":
+            self._existing.pop(item["k"], None)
+        elif item["para"] in self._blocks:
+            block = self._blocks[item["para"]]
+            block["photos"] = [photo for photo in block["photos"] if photo[2] != item["path"]]
+
     def _remove(self, item):
         """Take a placed photo out of the document."""
         self._pending.append(("veil", item["page"], item["rect"], None))
@@ -950,6 +1096,7 @@ class PagePreview(QAbstractScrollArea):
             self._selected = {"kind": "block", "para": item["para"], "path": None} \
                 if item["kind"] == "block" else None
         self._hover = None
+        self._forget(item)
         self._place_bar()
         self.viewport().update()
         if item["kind"] == "cell":
@@ -966,17 +1113,19 @@ class PagePreview(QAbstractScrollArea):
         self.setFocus(Qt.MouseFocusReason)
         pos = event.pos()
         chosen = self._selected_item()
-        for item in (chosen, self._hover):
-            if item is not None and self._cross(item).contains(QPointF(pos)):
-                return self._remove(item)
         if chosen is not None and chosen["kind"] != "own":
             for corner, square in self._handles(chosen):
                 if square.adjusted(-3, -3, 3, 3).contains(QPointF(pos)):
                     rect = self._on_page(chosen["page"], chosen["rect"])
-                    fixed = {"tl": rect.bottomRight(), "bl": rect.topRight(), "br": rect.topLeft()}[corner]
+                    fixed = {"tl": rect.bottomRight(), "tr": rect.bottomLeft(), "bl": rect.topRight(),
+                             "br": rect.topLeft()}[corner]
                     self._resize = {"item": chosen, "fixed": fixed, "start": QRectF(rect), "rect": QRectF(rect),
                                     "free": not self._keeps_ratio(self._selected)}
+                    self.bar.hide()
                     return
+        for item in (chosen, self._hover):
+            if item is not None and self._cross(item).contains(QPointF(pos)):
+                return self._remove(item)
         item = self._item_at(pos)
         if item is not None and item["kind"] == "own":      # a picture the document had: selected, not dragged
             self._selected = {"kind": "own", "k": item["k"]}
@@ -1023,25 +1172,28 @@ class PagePreview(QAbstractScrollArea):
         if drag is None:
             hover = self._item_at(pos)
             chosen = self._selected_item()
-            if hover is None and self._hover is not None and self._cross(self._hover).contains(QPointF(pos)):
-                hover = self._hover             # the cross hangs a little outside its photo
+            if hover is None and self._hover is not None and self._reach(self._hover).contains(QPointF(pos)):
+                hover = self._hover             # on the way to a cross that stands beside its photo
             if not self._same(hover, self._hover) and not (hover is None and self._hover is None):
                 self._hover = hover
                 self.viewport().update()
             cursor = Qt.ArrowCursor
-            if any(item is not None and self._cross(item).contains(QPointF(pos)) for item in (chosen, hover)):
-                cursor = Qt.PointingHandCursor
-            elif chosen is not None and chosen["kind"] != "own" and any(
+            if chosen is not None and chosen["kind"] != "own" and any(
                     sq.adjusted(-3, -3, 3, 3).contains(QPointF(pos)) for _c, sq in self._handles(chosen)):
-                cursor = Qt.SizeFDiagCursor
+                corner = next(c for c, sq in self._handles(chosen) if sq.adjusted(-3, -3, 3, 3).contains(QPointF(pos)))
+                cursor = Qt.SizeFDiagCursor if corner in ("tl", "br") else Qt.SizeBDiagCursor
+            elif any(item is not None and self._cross(item).contains(QPointF(pos)) for item in (chosen, hover)):
+                cursor = Qt.PointingHandCursor
             elif hover is not None and hover["kind"] == "own":
                 cursor = Qt.PointingHandCursor
             elif hover is not None or self._grid_photo_at(pos) is not None:
                 cursor = Qt.OpenHandCursor
             self.viewport().setCursor(cursor)
             return super().mouseMoveEvent(event)
-        if not drag["active"] and (pos - drag["start"]).manhattanLength() < 6:
+        if not drag["active"] and (pos - drag["start"]).manhattanLength() < 10:
             return
+        if not drag["active"]:
+            self.bar.hide()
         drag["active"], drag["at"] = True, pos
         other = self._grid_photo_at(pos) if drag["kind"] == "grid" else None
         if other is not None and other.path != drag["path"]:
@@ -1064,6 +1216,7 @@ class PagePreview(QAbstractScrollArea):
                     self.cell_photo_changed.emit(item["key"], dict(change, size="custom"))
                 else:
                     self._apply({"kind": "block", "para": item["para"], "path": item["path"]}, change)
+            self._place_bar()
             self.viewport().update()
             return
         drag, self._drag = self._drag, None
@@ -1073,7 +1226,7 @@ class PagePreview(QAbstractScrollArea):
         self.viewport().setCursor(Qt.OpenHandCursor)
         self.viewport().update()
         if not drag["active"] or drop is None:
-            return
+            return self._place_bar()
         self._land([drag["path"]], drop, drag)
 
     def _land(self, paths, drop, source=None):
@@ -1081,10 +1234,24 @@ class PagePreview(QAbstractScrollArea):
         if drop[0] == "swap":
             self.photos_swapped.emit(paths[0], drop[1].path)
             return
+        before = ""                             # the photo a drop into a block stands before
+        if drop[0] == "spot":
+            photos = self._blocks.get(drop[1], {}).get("photos", [])
+            before = photos[drop[2]][2] if 0 <= drop[2] < len(photos) else ""
+        moved = None
         if source is not None and source["kind"] in ("cell", "block"):
             self._pending.append(("veil", source["page"], source["rect"], None))
+            moved = self._cell_photos.get(source["key"]) if source["kind"] == "cell" else None
+            if not (drop[0] == "spot" and source["kind"] == "block" and source["para"] == drop[1]
+                    and drop[2] in (source["order"], source["order"] + 1)):
+                self._forget(source)
         if drop[0] == "cell":
             cell = drop[1]
+            if moved is not None:               # it stands in that cell now; one there takes its place
+                swapped = self._cell_photos.pop(cell.key, None)
+                self._cell_photos[cell.key] = dict(moved, page=None, rect=None)
+                if swapped is not None:
+                    self._cell_photos[source["key"]] = dict(swapped, page=None, rect=None)
             x, y, w, h = cell.rect
             self._pending.append(("photo", cell.page, (x + 3, y + 3, max(6.0, w - 6), max(6.0, h - 6)), paths[0]))
             self._selected = {"kind": "cell", "key": cell.key}
@@ -1094,11 +1261,16 @@ class PagePreview(QAbstractScrollArea):
                 self.photos_dropped.emit(list(paths), cell.key)
         elif drop[0] == "spot":
             _kind, para, position, marker = drop
+            if source is not None and source["kind"] == "block" and source["para"] == para \
+                    and position in (source["order"], source["order"] + 1):
+                self._pending = [entry for entry in self._pending if entry[0] != "veil"]
+                self._place_bar()
+                return self.viewport().update()     # put down where it was: nothing to do
             if marker is not None:
                 page, x, top, height = marker
                 self._pending.append(("photo", page, (x - height * 0.3, top, height * 0.6, height), paths[0]))
             self._selected = {"kind": "block", "para": para, "path": paths[0]}
-            self.block_drop.emit(list(paths), para, position)
+            self.block_drop.emit(list(paths), para, position, before)
         elif drop[0] == "under":
             line = drop[1]
             _x, y, _w, h = line.rect
@@ -1108,7 +1280,7 @@ class PagePreview(QAbstractScrollArea):
                 self._pending.append(("photo", line.page, (page_w / 2 - len(shown) * (side + 6) / 2
                                                            + i * (side + 6), y + h + 6, side, side * 0.75), path))
             self._selected = {"kind": "block", "para": line.index, "path": paths[0]}
-            self.block_drop.emit(list(paths), line.index, -1)
+            self.block_drop.emit(list(paths), line.index, -1, "")
         self._place_bar()
         self.viewport().update()
 

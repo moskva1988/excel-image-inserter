@@ -26,6 +26,22 @@ _LINE = re.compile(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\
 _TEXT = re.compile(r'<text [^>]*?\by="([-\d.]+)"[^>]*?\bx="([-\d. ]+)"[^>]*>([^<]*)</text>')
 _IMAGE = re.compile(r'<image x="([-\d.]+)" y="([-\d.]+)" width="([-\d.]+)" height="([-\d.]+)"')
 _FONTS = {"system_fonts": True}
+# A drawn page carries its fonts and pictures inside it: megabytes that are of
+# no use for finding lines and text, and slow every search down.
+_PAYLOAD = re.compile(r'href="data:[^"]*"')
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _body_items(data: bytes) -> list:
+    """The top-level items of the document's body, as XML elements."""
+    try:
+        from lxml import etree
+        with zipfile.ZipFile(io.BytesIO(data)) as src:
+            root = etree.fromstring(src.read("word/document.xml"))
+        body = root.find(f"{_W}body")
+        return list(body) if body is not None else []
+    except Exception:
+        return []
 
 
 def available() -> bool:
@@ -220,10 +236,15 @@ class RenderedDoc:
         self._svg: dict[int, str] = {}
         self._fragments = sorted(self._doc.layout(**_FONTS),
                                  key=lambda f: (f.physical_page, f.bounds.y))
-        self._items = [(item.kind, item.direct_body_index) for item in self._doc.story_items
-                       if item.direct_body_index is not None]
+        # which top-level items are tables and which paragraphs: read from the file
+        # itself (asking the engine for its story takes about a second on a long document)
+        self._body = _body_items(data)
+        kinds = {f"{_W}tbl": "table", f"{_W}p": "paragraph"}
+        self._items = [(kinds[item.tag], index) for index, item in enumerate(self._body) if item.tag in kinds]
         self._text_cache: dict[int, list] = {}
+        self._body_cache: dict[int, list] = {}
         self._furniture: set | None = None
+        self._picture_furniture: set | None = None
         self.cells: list[CellBox] = self._find_cells(data)
         self.paragraphs: list[ParaBox] = self._find_paragraphs()
         self.placed: list[PlacedPhoto] = self._find_placed(anchored or {})
@@ -287,7 +308,12 @@ class RenderedDoc:
 
     def _page_svg(self, index: int) -> str:
         if index not in self._svg:
-            self._svg[index] = self._doc.render_page_to_svg(index, **_FONTS).svg
+            svg = self._doc.render_page_to_svg(index, **_FONTS).svg
+            start = svg.find("<style")              # the fonts: megabytes, cut out by hand —
+            end = svg.find("</style>", start)       # a pattern is slow on a text this long
+            if 0 <= start < end:
+                svg = svg[:start] + svg[end + 8:]
+            self._svg[index] = _PAYLOAD.sub('href=""', svg)
         return self._svg[index]
 
     def pictures(self, index: int) -> list[tuple]:
@@ -299,12 +325,10 @@ class RenderedDoc:
         position in the body: (rows, widths of the grid columns). A row is
         (its cells as (first grid column, columns spanned), how much text it
         holds, whether it is a heading row repeated on every page)."""
-        try:
-            from docx import Document
-            from docx.oxml.ns import qn
-            body = list(Document(io.BytesIO(data)).element.body.iterchildren())
-        except Exception:
-            return {}
+        def qn(name):                               # "w:tbl" → the full name
+            return _W + name.split(":", 1)[1]
+
+        body = self._body
         out = {}
         for position, item in enumerate(body):
             if item.tag != qn("w:tbl"):
@@ -346,7 +370,19 @@ class RenderedDoc:
                 here = {(round(x), round(y), n) for x, y, n in self._texts(page)}
                 there = {(round(x), round(y), n) for x, y, n in self._texts(other)}
                 self._furniture = here & there
-        return [t for t in self._texts(page) if (round(t[0]), round(t[1]), t[2]) not in self._furniture]
+        if page not in self._body_cache:            # asked for once per table row: kept
+            self._body_cache[page] = [t for t in self._texts(page)
+                                      if (round(t[0]), round(t[1]), t[2]) not in self._furniture]
+        return self._body_cache[page]
+
+    def _body_pictures(self, page: int) -> list[tuple]:
+        """Pictures of a page without those every page has in the same place (a watermark)."""
+        if self._picture_furniture is None:
+            self._picture_furniture = set()
+            if self.page_count > 1:
+                self._picture_furniture = {tuple(round(v) for v in r) for r in self.pictures(0)} & \
+                    {tuple(round(v) for v in r) for r in self.pictures(1)}
+        return [r for r in self.pictures(page) if tuple(round(v) for v in r) not in self._picture_furniture]
 
     def _find_cells(self, data: bytes) -> list[CellBox]:
         """Cells of bordered tables, from the border lines the page draws.
@@ -405,6 +441,7 @@ class RenderedDoc:
             grid = max((col + width for spans, _n, _h in rows or () for col, width in spans), default=0)
             flat = iter(assigned)
             for page, xs, ys, _amounts in parts:
+                pictures = self._body_pictures(page)
                 edges = _column_edges(xs, widths) if grid and grid == len(widths) else None
                 for r in range(len(ys) - 1):
                     row = next(flat)
@@ -417,12 +454,17 @@ class RenderedDoc:
                     for col, width in spans:
                         if col + width < len(at):
                             left, right = at[col], at[col + width]
-                            lowest = max((y for x, y, _n in self._body_texts(page)
+                            lowest = max((y + 3.0 for x, y, _n in self._body_texts(page)
                                           if left - 0.5 <= x < right and ys[r] < y <= ys[r + 1] + 0.5),
                                          default=None)
+                            # a picture already in the cell takes room as its text does
+                            lowest = max([y + h + 2.0 for x, y, w, h in pictures
+                                          if left - 1 <= x and x + w <= right + 1
+                                          and ys[r] - 1 <= y and y + h <= ys[r + 1] + 1]
+                                         + ([lowest] if lowest is not None else []), default=None)
                             cells.append(CellBox(page, (left, ys[r], right - left, ys[r + 1] - ys[r]),
                                                  number[body], row, col,
-                                                 0.0 if lowest is None else lowest - ys[r] + 3.0))
+                                                 0.0 if lowest is None else lowest - ys[r]))
         return cells
 
     def _find_cell_photos(self, in_cells) -> dict:

@@ -24,7 +24,7 @@ from qfluentwidgets import (
 from app.core import doc_convert, doc_render, imaging
 from app.core.doc_layout import BLOCK_COLS, CAPTIONS, plan_document
 from app.core.word_writer import (
-    WordWorker, document_bytes, read_page_setup, take_out_pictures, weight_in_file,
+    MIN_IN_CELL, WordWorker, document_bytes, read_page_setup, take_out_pictures, weight_in_file,
 )
 from app.ui.groups_panel import GroupsPanel
 from app.ui.page_preview import PagePreview, weight_text
@@ -33,6 +33,7 @@ from app.ui.widgets import make_card, settings_column
 SIZES_IN_FILE = [("Up to 1600 px", 1600), ("Up to 1200 px", 1200), ("Up to 2400 px", 2400),
                  ("Original size", None)]
 PREVIEW_PX = 700            # photos inside the preview document: light, the layout is the same
+FAR_DPI = 40.0              # pages that are not on the screen are drawn this small
 
 
 class PhotoDialog(QDialog):
@@ -84,9 +85,11 @@ def build_and_draw(params: dict):
     A photo set to fit its cell must not make the cell taller. How tall the
     text and the padding in a cell are is known only roughly beforehand, so
     the page is measured: where a cell came out taller than it was, the photo
-    in it is cut down by that much ("trim") and the document is built again.
-    The trims are in the final params, so the saved file is the same."""
-    for _attempt in range(3):
+    in it is cut down by that much ("trim") and the document is built again;
+    one already as small as it gets is trimmed out of the line altogether (it
+    then lies over the cell). The trims are in the final params, so the saved
+    file is the same."""
+    for _attempt in range(4):
         data, plan = document_bytes(params)
         shown = doc_render.RenderedDoc.of(data, plan)
         heights = shown.cell_heights()
@@ -100,7 +103,8 @@ def build_and_draw(params: dict):
             over = tall - float(place["cell_h"])
             # the photo is what made it taller only if it reaches to the bottom of the cell
             if over > 0.75 and tall - item["h"] - float(place.get("used") or 0.0) < 14.0:
-                grown[tuple(item["key"])] = over + 0.5
+                grown[tuple(item["key"])] = over + 0.5 if item["h"] > MIN_IN_CELL + 0.5 \
+                    else float(place["cell_h"])
         if not grown:
             break
         params = dict(params, placements=[
@@ -134,9 +138,13 @@ class DocRenderWorker(QThread):
         super().__init__(parent)
         self._jobs: queue.Queue = queue.Queue()
         self._last = None               # (params keys, RenderedDoc, plan, trims): redraw sharper without rebuilding
+        self._builds = 0                # how many documents were built: tells one drawing from another
 
-    def request(self, token: int, params: dict, dpi: float):
-        self._jobs.put((token, params, dpi))
+    def request(self, token: int, params: dict, dpi: float, visible=None):
+        """``visible``: the pages on the screen. They are drawn at ``dpi``, the
+        others small — nobody looks at those until they are scrolled to, and
+        drawing every page sharp took as long as laying the document out."""
+        self._jobs.put((token, params, dpi, visible))
 
     def run(self):
         while True:
@@ -145,18 +153,22 @@ class DocRenderWorker(QThread):
                 job = self._jobs.get()
             if job is None:
                 return
-            token, params, dpi = job
+            token, params, dpi, visible = job
             try:
                 # light photos for the drawing: how large they are stored changes nothing on the page
                 params = dict(params, max_px=PREVIEW_PX, photo_px={})
                 if self._last is None or _key(params) not in self._last[0]:
+                    self._builds += 1
                     final, shown, plan = build_and_draw(params)
                     trims = {(pl["table"], pl["row"], pl["col"]): pl["trim"]
                              for pl in final.get("placements") or () if pl.get("trim")}
                     self._last = ({_key(params), _key(final)}, shown, plan, trims)
                 _keys, shown, plan, trims = self._last
-                images = [QImage.fromData(shown.page_png(i, dpi)) for i in range(shown.page_count)]
+                sharp = set(range(shown.page_count)) if visible is None else set(visible)
+                images = [QImage.fromData(shown.page_png(i, dpi if i in sharp else FAR_DPI))
+                          for i in range(shown.page_count)]
                 self.drawn.emit(token, {
+                    "build": self._builds, "sharp": sharp, "dpi": dpi,
                     "sizes": shown.pages, "images": images, "cells": shown.cells, "plan": plan,
                     "paragraphs": shown.paragraphs, "placed": shown.placed,
                     "cell_photos": shown.cell_photos, "block_frames": shown.block_frames,
@@ -228,6 +240,7 @@ class WordTab(QWidget):
         self._cell_w: dict[tuple, float] = {}
         self._cell_h: dict[tuple, float] = {}
         self._cell_used: dict[tuple, float] = {}
+        self._crowded: set[tuple] = set()           # cells whose "fit" photo had to go over the text
         # what the next photo or block starts with: what was chosen last
         size = settings.value("word/cell_size", "cell")
         wrap = settings.value("word/cell_wrap", "inline")
@@ -258,6 +271,7 @@ class WordTab(QWidget):
         self._undo: tuple | None = None             # (document, its copy from before the last save)
         self._kept: str | None = None               # the copy being made for a save in progress
         self._token = 0
+        self._shown_build = -1                      # which of the renderer's documents the page shows
         self.worker = None
         self._live = doc_render.available()
         self._renderer = DocRenderWorker(self) if self._live else None
@@ -753,6 +767,7 @@ class WordTab(QWidget):
         plan = plan_document(p, self._size_of, lambda path: self._info(path)[2])
         self._plan = plan
         if self._live:
+            self.page_preview.set_busy(True)
             self._draw_timer.start()            # the real pages follow in a moment
         else:
             self.page_preview.set_plan(plan, "New page" if p["doc_path"] else "Page")
@@ -774,7 +789,7 @@ class WordTab(QWidget):
         jobs = [(path, self._px_of(path)) for path in self._photos_in_document()]
         chosen = self.page_preview.selected()       # the one being looked at comes first
         first = chosen.get("path") if chosen and chosen["kind"] == "block" else \
-            self._placements.get(chosen["key"], {}).get("path") if chosen else None
+            self._placements.get(chosen["key"], {}).get("path") if chosen and chosen["kind"] == "cell" else None
         jobs.sort(key=lambda job: job[0] != first)
         self._weigher.request([job for job in jobs if job not in self._weights])
 
@@ -844,12 +859,20 @@ class WordTab(QWidget):
         if self._renderer is None:
             return
         self._token += 1
-        self.page_preview.set_busy(True)
-        self._renderer.request(self._token, self.params(), self.page_preview.wanted_dpi())
+        self._renderer.request(self._token, self.params(), self.page_preview.wanted_dpi(),
+                               self.page_preview.visible_pages())
 
     def _on_drawn(self, token, result):
-        if token != self._token:
+        # a change made since this was asked for is about to be asked for itself:
+        # shown now, this drawing would take that change off the page for a moment
+        if token != self._token or self._draw_timer.isActive():
             return
+        if result["build"] == self._shown_build:            # the same document: nothing on it changed
+            images = [QPixmap.fromImage(image) for image in result["images"]]
+            self.page_preview.set_images(images, result["sharp"], result["dpi"])
+            self.page_preview.settled()
+            return
+        self._shown_build = result["build"]
         self._cells = result["cells"]
         for cell in self._cells:
             self._cell_w.setdefault(cell.key, cell.rect[2])
@@ -860,24 +883,27 @@ class WordTab(QWidget):
             if key in self._placements:
                 self._placements[key]["trim"] = trim
         self._paragraphs = result["paragraphs"]
+        self._crowded = {tuple(item["key"]) for item in result["plan"].in_cells if item.get("no_room")}
         images = [QPixmap.fromImage(image) for image in result["images"]]
         cell_photos = {}
         for key, photo in self._placements.items():
             page, rect = result["cell_photos"].get(key, (None, None))
             cell_photos[key] = {"path": photo["path"], "page": page, "rect": rect, "size": photo["size"],
                                 "wrap": photo["wrap"], "ratio": photo.get("ratio", True),
-                                "align": photo.get("align", "center")}
+                                "align": photo.get("align", "center"), "no_room": key in self._crowded}
         blocks = {}
         for para, block in self._blocks.items():
             photos = [(photo.page, photo.rect, block["paths"][photo.order])
                       for photo in result["placed"]
                       if photo.para == para and photo.order < len(block["paths"])]
-            blocks[para] = dict(block, frames=result["block_frames"].get(para, []), photos=photos)
+            blocks[para] = dict(block, frames=result["block_frames"].get(para, []), photos=photos,
+                                own={path: dict(own) for path, own in (block.get("own") or {}).items()})
         self._pictures = {info["k"]: info for info in result["pictures"]}
         existing = {k: dict(self._pictures[k], page=page, rect=rect)
                     for k, (page, rect) in result["existing"].items() if k in self._pictures}
         self.page_preview.set_document(result["sizes"], images, result["cells"], result["plan"],
                                        result["plan_page"], self._paragraphs, cell_photos, blocks, existing)
+        self.page_preview.set_images(images, result["sharp"], result["dpi"])
         self._update_info(result["plan"], len(images))
 
     def _on_draw_failed(self, token, message):
@@ -887,11 +913,22 @@ class WordTab(QWidget):
         self.lbl_preview_info.setText(f"The document could not be drawn: {message}")
 
     # ── The pictures the document had before ──────────────────────────────
+    def _measure_again(self, numbers):
+        """The cells those pictures stand in have another room once they go or
+        come back: measured afresh on the next drawing."""
+        for k in numbers:
+            cell = (self._pictures.get(k) or {}).get("cell")
+            if cell is not None and tuple(cell) not in self._placements:
+                for known in (self._cell_w, self._cell_h, self._cell_used):
+                    known.pop(tuple(cell), None)
+
     def _on_existing_removed(self, numbers):
         self._deleted.update(numbers)
+        self._measure_again(numbers)
         self._on_settings_changed()
 
     def _restore_deleted(self):
+        self._measure_again(self._deleted)
         self._deleted.clear()
         self._on_settings_changed()
 
@@ -910,6 +947,7 @@ class WordTab(QWidget):
         if not files:
             return self._on_settings_changed()
         self._taken.update(files)
+        self._measure_again(files)
         self.library.add(list(files.values()))
         self._on_settings_changed()
         self.lbl_status.setText(f"Saved to the folder “{Path(next(iter(files.values()))).parent.name}” "
@@ -920,11 +958,19 @@ class WordTab(QWidget):
         table of photos becomes a block under the line above it, a picture in
         a cell a photo in that cell. They can then be changed like any."""
         infos = [self._pictures[k] for k in sorted(numbers) if k in self._pictures]
+        first = infos[0] if infos else None
+        if first is None or (first["under"] is None and not (
+                first["group"] is None and first["cell"] is not None and self._cell_is_free(tuple(first["cell"])))):
+            # taken out, they would only leave the document: there is no line above them to stand under
+            self.lbl_status.setText("These pictures have no line of text above them, so they cannot be "
+                                    "changed where they stand. “Take out” puts them on the list.")
+            return self._on_settings_changed()
         files = self._take_files([info["k"] for info in infos])
         infos = [info for info in infos if info["k"] in files]
         if not infos:
             return self._on_settings_changed()
         self._taken.update(files)
+        self._measure_again(files)
         self.library.add(list(files.values()))
         first = infos[0]
         if first["group"] is None and first["cell"] is not None and self._cell_is_free(tuple(first["cell"])):
@@ -957,7 +1003,8 @@ class WordTab(QWidget):
         """The first photo goes into the cell it was dropped on, the next ones
         into the free cells below it in the same column."""
         table, row, col = key
-        column = sorted(c.key for c in self._cells if c.table == table and c.col == col and c.row >= row)
+        # a row that runs over a page break is drawn on both pages, but it is one cell
+        column = sorted({c.key for c in self._cells if c.table == table and c.col == col and c.row >= row})
         for path in paths:
             self._take_out(path)
         targets = [key] + [k for k in column if k != key and self._cell_is_free(k)]
@@ -982,9 +1029,13 @@ class WordTab(QWidget):
         photo = self._placements.get(key)
         if photo is None:
             return
-        if change.get("size") == "custom" and not change.get("width") and not photo.get("width"):
+        chosen = "wrap" in change
+        if key in self._crowded and change.get("width") and not chosen:
+            change = dict(change, wrap="front")     # resized where it lies, over the cell: it stays there
+        if change.get("size") == "custom" and not change.get("width"):
+            # from the size it has now, not one it had some time before
             located = self.page_preview._cell_photos.get(key, {}).get("rect")
-            change = dict(change, width=located[2] if located else 120.0)   # start from the size it has
+            change = dict(change, width=located[2] if located else (photo.get("width") or 120.0))
         if change.get("ratio") is False:                    # its sides are set apart from now on
             change = dict(change, size="custom")
         elif change.get("ratio") or change.get("size") in ("cell", "width") or \
@@ -1001,8 +1052,9 @@ class WordTab(QWidget):
         if photo["size"] in ("cell", "width"):
             self._cell_defaults["size"] = photo["size"]
             self.settings.setValue("word/cell_size", photo["size"])
-        self._cell_defaults["wrap"] = photo["wrap"]
-        self.settings.setValue("word/cell_wrap", photo["wrap"])
+        if chosen:
+            self._cell_defaults["wrap"] = photo["wrap"]
+            self.settings.setValue("word/cell_wrap", photo["wrap"])
         self._on_settings_changed()
 
     def _on_cell_photo_removed(self, key):
@@ -1011,19 +1063,27 @@ class WordTab(QWidget):
             self._last_cell = None
         self._on_settings_changed()
 
-    def _on_block_drop(self, paths, para, position):
+    def _on_block_drop(self, paths, para, position, before=""):
         """Photos dropped onto a line of text or into the block under it: they
-        take the given position among its photos (-1: after the last)."""
+        take the given position among its photos (-1: after the last), or
+        stand before the photo ``before`` when that one is still there — the
+        page they were dropped on may be a moment behind. What a photo had of
+        its own (size, alignment) goes with it."""
         present = self._blocks.get(para, {}).get("paths", [])
         if position >= 0:                       # those moved from earlier in the same block
             position -= sum(1 for path in paths if path in present[:position])
+        own = {path: dict(single) for block in self._blocks.values()
+               for path, single in (block.get("own") or {}).items() if path in paths and single}
         for path in paths:
             self._take_out(path)
         block = self._blocks.setdefault(para, dict(self._block_defaults, paths=[], width=None,
                                                    height=None, ratio=True, align="center", own={}))
+        if before and before in block["paths"]:
+            position = block["paths"].index(before)
         if position < 0 or position > len(block["paths"]):
             position = len(block["paths"])
         block["paths"][position:position] = list(paths)
+        block.setdefault("own", {}).update(own)
         self._on_settings_changed()
 
     def _on_block_photo_removed(self, path):
@@ -1105,8 +1165,8 @@ class WordTab(QWidget):
         if self._last_cell is None:
             return []
         table, row, col = self._last_cell
-        return sorted(c.key for c in self._cells
-                      if c.table == table and c.col == col and c.row > row and self._cell_is_free(c.key))
+        return sorted({c.key for c in self._cells                  # one row may be on two pages
+                       if c.table == table and c.col == col and c.row > row and self._cell_is_free(c.key)})
 
     def _fill_down(self):
         for path, target in zip(self._next_photos(), self._free_below()):
