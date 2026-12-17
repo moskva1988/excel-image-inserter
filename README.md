@@ -40,6 +40,8 @@ one for all of them.
 - **Preview**: the result, the original, and a loupe, before anything is saved.
 - The originals are not changed unless you choose *Overwrite originals*.
 
+**Upscale** makes small photos larger before the other steps: plainly (smooth, with mild sharpening) or with the Real-ESRGAN AI, on the whole photo or on an area drawn on it. The AI runs on the computer itself; its small model comes with the program, the large one (67 MB) is downloaded once when asked for. The AI invents detail: check the result before using it as evidence. Real-ESRGAN by Xintao Wang, BSD 3-Clause (see `app/models/LICENSE-Real-ESRGAN.txt`).
+
 ## Insert into Excel
 
 - The preview shows **the real sheet to scale**: its column widths, row

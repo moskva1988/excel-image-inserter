@@ -8,7 +8,7 @@ import queue
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 from PyQt5.QtGui import QImage, QPixmap
 
-from app.core import imaging
+from app.core import ai_upscale, imaging
 from app.core.models import THUMB_SIZE
 
 
@@ -104,6 +104,7 @@ class PreviewRenderer(QThread):
 
     rendered = pyqtSignal(int, QImage, int, int, object)   # token, image, final w, final h, meta
     failed = pyqtSignal(int, str)
+    ai_step = pyqtSignal(int, int, int)                     # token, tiles done, tiles in all
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -125,7 +126,18 @@ class PreviewRenderer(QThread):
             try:
                 img, (w, h), meta = imaging.render_preview(path, cfg, max_side=max_side, mode=mode)
                 meta["mode"] = mode
+                meta["ai_pending"] = mode == "result" and bool(cfg.get("ai_model"))
                 self.rendered.emit(token, pil_to_qimage(img), w, h, meta)
+                if meta["ai_pending"]:
+                    # the AI takes seconds or minutes: shown when done, dropped when something newer is asked
+                    img, (w, h), meta = imaging.render_preview(
+                        path, cfg, max_side=max_side, mode=mode, ai=True,
+                        on_step=lambda done, total, t=token: self.ai_step.emit(t, done, total),
+                        cancelled=lambda: not self._jobs.empty())
+                    meta.update(mode=mode, ai_pending=False)
+                    self.rendered.emit(token, pil_to_qimage(img), w, h, meta)
+            except ai_upscale.Cancelled:
+                pass
             except Exception as e:
                 self.failed.emit(token, str(e))
 

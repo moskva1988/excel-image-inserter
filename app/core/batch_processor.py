@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from app.core import imaging
+from app.core import ai_upscale, imaging
 
 
 def plan_outputs(paths, out_dir, cfg) -> list[tuple[str, str]]:
@@ -53,12 +53,18 @@ class BatchWorker(QThread):
         for i, (src, dst) in enumerate(self.plan, start=1):
             if self._cancel:
                 break
-            self.progress.emit(i, total, Path(src).name)
+            name = Path(src).name
+            self.progress.emit(i, total, name)
             try:
-                info = imaging.process_file(src, dst, self.cfg)
+                info = imaging.process_file(
+                    src, dst, self.cfg, cancelled=lambda: self._cancel,
+                    on_step=lambda done, steps, i=i, name=name: self.progress.emit(
+                        i, total, f"{name} · AI {done}/{steps}"))
                 written.append((src, dst))
                 if info["erase_wanted"] and not info["erased"]:
                     no_date.append(Path(src).name)
+            except ai_upscale.Cancelled:    # stopped in the middle of a photo: that file is not written
+                break
             except Exception as e:       # one bad file must not stop the rest
                 errors.append((Path(src).name, str(e) or type(e).__name__))
                 try:

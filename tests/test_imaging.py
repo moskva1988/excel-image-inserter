@@ -184,3 +184,67 @@ def test_date_taken_falls_back_to_file_date(tmp_path):
     old = datetime(2021, 3, 4, 5, 6, 7)
     os.utime(src, (old.timestamp(), old.timestamp()))
     assert imaging.date_taken(src) == old
+
+
+# ── Upscale: enlarged before the other steps ──────────────────────────────────
+def edged(path, size=(400, 300)):
+    """A photo with a sharp edge down the middle."""
+    img = Image.new("RGB", size, (30, 30, 30))
+    img.paste((230, 230, 230), (size[0] // 2, 0, size[0], size[1]))
+    img.save(path, quality=95)
+    return str(path)
+
+
+@pytest.mark.parametrize("k", [2, 3, 4])
+def test_upscale_makes_the_photo_that_many_times_larger(tmp_path, k):
+    src = edged(tmp_path / "small.jpg")
+    cfg = imaging.with_defaults({"upscale": k})
+    assert imaging.final_size(400, 300, cfg) == (400 * k, 300 * k)
+    imaging.process_file(src, str(tmp_path / "out.jpg"), cfg)
+    assert Image.open(tmp_path / "out.jpg").size == (400 * k, 300 * k)
+
+
+def test_upscale_comes_before_crop_and_resize(tmp_path):
+    src = edged(tmp_path / "small.jpg")
+    cfg = imaging.with_defaults({"upscale": 4, "crop_ratio": (1, 1), "resize_mode": "long_side",
+                                 "resize_long_side": 1000})
+    assert imaging.final_size(400, 300, cfg) == (1000, 1000)          # 1600×1200 → 1200×1200 → 1000
+    imaging.process_file(src, str(tmp_path / "out.jpg"), cfg)
+    assert Image.open(tmp_path / "out.jpg").size == (1000, 1000)
+
+
+def test_upscaled_edges_are_sharper_than_a_plain_enlargement(tmp_path):
+    src = Image.open(edged(tmp_path / "small.jpg")).convert("L")
+    plain = src.resize((800, 600), Image.BILINEAR)
+    ours = imaging.upscale(src, 2)
+    row = 300
+
+    def steepest(img):
+        line = [img.getpixel((x, row)) for x in range(img.width)]
+        return max(abs(a - b) for a, b in zip(line, line[1:]))
+    assert steepest(ours) > steepest(plain)
+
+
+def test_upscale_has_a_bound(tmp_path):
+    cfg = {"upscale": 4}
+    assert imaging.upscale_factor(6000, 4000, cfg) == 2.0           # 12000 px at most
+    assert imaging.upscale_factor(20000, 100, cfg) == 1.0          # never made smaller
+    assert imaging.upscale_factor(400, 300, {"upscale": 1}) == 1.0
+    assert imaging.upscale_factor(400, 300, {}) == 1.0
+
+
+def test_preview_shows_the_upscaled_photo(tmp_path):
+    src = edged(tmp_path / "small.jpg")
+    img, size, _meta = imaging.render_preview(src, imaging.with_defaults({"upscale": 3}), max_side=1000)
+    assert size == (1200, 900) and max(img.size) == 1000
+
+
+def test_a_date_on_an_upscaled_photo_stays_in_its_corner(tmp_path):
+    src = make_photo(tmp_path / "p.jpg", size=(400, 300), color=(20, 20, 20))
+    cfg = imaging.with_defaults({"upscale": 2, "watermark_mode": "date", "wm_position": "Bottom-right",
+                                 "wm_color": (255, 255, 255), "wm_date_dt": datetime(2026, 1, 2)})
+    imaging.process_file(src, str(tmp_path / "out.jpg"), cfg)
+    out = Image.open(tmp_path / "out.jpg").convert("L")
+    assert out.size == (800, 600)
+    bright = [(x, y) for x in range(0, 800, 4) for y in range(0, 600, 4) if out.getpixel((x, y)) > 128]
+    assert bright and min(x for x, _y in bright) > 400 and min(y for _x, y in bright) > 400

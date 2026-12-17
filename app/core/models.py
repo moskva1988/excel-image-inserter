@@ -1,7 +1,7 @@
 # ── Constants ──────────────────────────────────────────────────────────────────
 APP_NAME = "Image Manager"
 APP_VERSION = "2.0.0"
-BUILD_NUMBER = "20261216"
+BUILD_NUMBER = "20261217"
 SETTINGS_ORG = "ImageManager"
 # «Support the author»: the program's key on the support page, and how many
 # photos it must have processed or inserted since the last offer before the next

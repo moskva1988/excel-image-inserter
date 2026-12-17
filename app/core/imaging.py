@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 SUPPORTED_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -65,6 +65,12 @@ _FORMAT_EXT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp", "T
 DEFAULTS = {
     # crop — (w, h) ratio or None
     "crop_ratio": None,
+    # enlarge first — 1 (not), 2, 3 or 4 times: Lanczos with a mild sharpening
+    "upscale": 1,
+    # draw in detail with an AI model while enlarging — None, "small" or "large" (see ai_upscale);
+    # on the whole photo, or only on its area in "ai_areas" ({photo path: (l, t, r, b), source px})
+    "ai_model": None,
+    "ai_areas": {},
     # resize — "none" | "long_side" | "percent" | "exact"
     "resize_mode": "none",
     "resize_long_side": 1920,
@@ -189,6 +195,85 @@ def crop_center(img: Image.Image, ratio) -> Image.Image:
     return img.crop(box)
 
 
+UPSCALE_LIMIT = 12000           # an enlarged photo is not made longer than this, px
+
+
+def upscale_factor(w: int, h: int, cfg: dict) -> float:
+    """How many times a w×h photo is enlarged before the other steps: as
+    asked, but never past UPSCALE_LIMIT on its long side, nor below 1."""
+    try:
+        k = float(cfg.get("upscale") or 1)
+    except (TypeError, ValueError):
+        k = 1.0
+    if k <= 1 or not w or not h:
+        return 1.0
+    return max(1.0, min(k, UPSCALE_LIMIT / max(w, h)))
+
+
+def upscale(img: Image.Image, k: float) -> Image.Image:
+    """The photo ``k`` times larger: Lanczos, then a mild unsharp mask, so the
+    edges do not come out soft. It adds no detail the photo did not have."""
+    if k <= 1:
+        return img
+    if img.mode not in ("RGB", "RGBA", "L"):
+        img = img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB")
+    big = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))), Image.LANCZOS)
+    return big.filter(ImageFilter.UnsharpMask(radius=max(1.0, 0.6 * k), percent=60, threshold=2))
+
+
+AI_FEATHER = 12                 # px of the photo over which an AI area fades into the rest
+
+
+def _feather(w: int, h: int, edges, width: int) -> Image.Image:
+    """A mask, opaque inside and fading to clear over ``width`` px at the
+    ``edges`` ("l", "t", "r", "b") — those that border the rest of the photo."""
+    import numpy as np
+    ramp_x, ramp_y = np.ones(w, np.float32), np.ones(h, np.float32)
+    if width > 0:
+        steps = np.minimum(1.0, (np.arange(max(w, h)) + 1) / float(width))
+        if "l" in edges:
+            ramp_x = np.minimum(ramp_x, steps[:w])
+        if "r" in edges:
+            ramp_x = np.minimum(ramp_x, steps[:w][::-1])
+        if "t" in edges:
+            ramp_y = np.minimum(ramp_y, steps[:h])
+        if "b" in edges:
+            ramp_y = np.minimum(ramp_y, steps[:h][::-1])
+    return Image.fromarray((np.outer(ramp_y, ramp_x) * 255 + 0.5).astype("uint8"), "L")
+
+
+def enlarge(img: Image.Image, cfg: dict, k: float, area=None, on_step=None, cancelled=None) -> Image.Image:
+    """The photo ``k`` times larger (k may be 1: the AI then only redraws it).
+    With an AI model chosen, the model does it — on all of the photo, or only
+    on ``area`` (l, t, r, b in px of ``img``), which then fades into the plain
+    enlargement around it."""
+    from app.core import ai_upscale
+    model = cfg.get("ai_model")
+    if not model:
+        return upscale(img, k)
+    if not ai_upscale.available(model):         # never quietly the plain way: one would think it was the AI
+        raise FileNotFoundError("The AI model is not on this computer: download it first (Resize card).")
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB")
+    size = (max(1, round(img.width * k)), max(1, round(img.height * k)))
+    if area is None:
+        return ai_upscale.enlarge4(img, model, on_step, cancelled).resize(size, Image.LANCZOS)
+    l, t, r, b = (int(round(v)) for v in area)
+    l, t = max(0, min(l, img.width - 1)), max(0, min(t, img.height - 1))
+    r, b = max(l + 1, min(r, img.width)), max(t + 1, min(b, img.height))
+    base = upscale(img, k) if k > 1 else img.copy()
+    # a margin around the area, so the fade happens on drawn-in pixels, not on its edge
+    m = AI_FEATHER
+    box = (max(0, l - m), max(0, t - m), min(img.width, r + m), min(img.height, b + m))
+    done = ai_upscale.enlarge4(img.crop(box), model, on_step, cancelled)
+    at = (round(box[0] * k), round(box[1] * k))
+    patch = done.resize((max(1, round(box[2] * k) - at[0]), max(1, round(box[3] * k) - at[1])), Image.LANCZOS)
+    edges = [side for side, inner in (("l", box[0] > 0), ("t", box[1] > 0), ("r", box[2] < img.width),
+                                      ("b", box[3] < img.height)) if inner]
+    base.paste(patch.convert(base.mode), at, _feather(patch.width, patch.height, edges, round(m * k)))
+    return base
+
+
 def resized_size(w: int, h: int, cfg: dict) -> tuple[int, int]:
     """Size after the resize step of ``cfg`` for a w×h image."""
     mode = cfg.get("resize_mode", "none")
@@ -210,7 +295,9 @@ def resized_size(w: int, h: int, cfg: dict) -> tuple[int, int]:
 
 
 def final_size(w: int, h: int, cfg: dict) -> tuple[int, int]:
-    """Size of the saved image for a w×h source: crop, then resize."""
+    """Size of the saved image for a w×h source: enlarge, crop, then resize."""
+    k = upscale_factor(w, h, cfg)
+    w, h = max(1, round(w * k)), max(1, round(h * k))
     l, t, r, b = crop_box(w, h, cfg.get("crop_ratio"))
     return resized_size(r - l, b - t, cfg)
 
@@ -434,17 +521,22 @@ def match_place(hits, src_w: int, src_h: int, cfg: dict, scale: float = 1.0):
     l, t, r, b = hit.ink_box
     if l < cl or t < ct or r > cr or b > cb:
         return None
-    fw, fh = resized_size(cr - cl, cb - ct, cfg)
+    k = upscale_factor(src_w, src_h, cfg)
+    fw, fh = resized_size(max(1, round((cr - cl) * k)), max(1, round((cb - ct) * k)), cfg)
     sx, sy = fw / (cr - cl) * scale, fh / (cb - ct) * scale
     return ((l - cl) * sx, (t - ct) * sy, (r - cl) * sx, (b - ct) * sy), hit.color
 
 
 # ── Pipelines ─────────────────────────────────────────────────────────────────
 def process_image(img: Image.Image, cfg: dict, taken: datetime | None = None,
-                  hits=()) -> Image.Image:
-    """Full-quality result: erase → crop → resize → stamp."""
+                  hits=(), area=None, on_step=None, cancelled=None) -> Image.Image:
+    """Full-quality result: erase → enlarge → crop → resize → stamp. The
+    dates are found and erased on the photo as it was taken, before it is enlarged.
+    ``area``: where the AI model works (see enlarge); ``on_step``,
+    ``cancelled``: its progress and a way to stop it."""
     src_w, src_h = img.size
     img = paste_hits(img, hits)
+    img = enlarge(img, cfg, upscale_factor(src_w, src_h, cfg), area, on_step, cancelled)
     img = crop_center(img, cfg.get("crop_ratio"))
     img = resize(img, cfg)
     return apply_stamp(img, cfg, taken=taken, place=match_place(hits, src_w, src_h, cfg))
@@ -493,20 +585,26 @@ def render_loupe(path, cfg: dict):
     return sheet
 
 
-def render_preview(path, cfg: dict, max_side: int = 1400, mode: str = "result"):
+def render_preview(path, cfg: dict, max_side: int = 1400, mode: str = "result", ai: bool = False,
+                   on_step=None, cancelled=None):
     """Fast look-alike of ``process_file`` for the screen.
 
     Returns (image, size the saved file will have, meta). The stamp is drawn at
     preview scale, so its proportions match the final image. ``mode``:
     "result", "original" (the untouched photo) or "loupe" (the erased date up
     close, before above after). ``meta`` tells the view what it is showing:
-    "src_size", "view_box" (the part of the original in the image, or None)
-    and "areas" (what is erased on this photo).
+    "src_size", "view_box" (the part of the original in the image, or None),
+    "areas" (what is erased on this photo) and "ai" (whether the AI model drew it).
+
+    The AI model takes seconds to minutes, so it runs only when ``ai`` is
+    asked for (``on_step``, ``cancelled`` as for process_file). It works on the
+    photo at the size of the screen, so the preview is close to the result,
+    not the same.
     """
     full_w, full_h = image_size(path)
     out_w, out_h = final_size(full_w, full_h, cfg)
     hits = erase_hits(path, cfg)
-    meta = {"src_size": (full_w, full_h), "areas": _area_list(hits), "view_box": None}
+    meta = {"src_size": (full_w, full_h), "areas": _area_list(hits), "view_box": None, "ai": False}
 
     if mode == "loupe" and hits:
         sheet = render_loupe(path, cfg)
@@ -519,16 +617,25 @@ def render_preview(path, cfg: dict, max_side: int = 1400, mode: str = "result"):
 
     img = paste_hits(img, hits, scale=img.width / full_w)
     meta["view_box"] = crop_box(full_w, full_h, cfg.get("crop_ratio"))
+    k = upscale_factor(full_w, full_h, cfg)
+    if ai and cfg.get("ai_model"):
+        s = img.width / full_w
+        area = (cfg.get("ai_areas") or {}).get(str(path))
+        area = tuple(v * s for v in area) if area else None
+        img = enlarge(img, cfg, max(1.0, min(k, max_side / max(img.size))), area, on_step, cancelled)
+        meta["ai"] = True
     img = crop_center(img, cfg.get("crop_ratio"))
     # The preview can't show more pixels than the result will have.
     limit = min(max_side, max(out_w, out_h))
     if max(img.size) > limit:
-        k = limit / max(img.size)
-        img = img.resize((max(1, round(img.width * k)), max(1, round(img.height * k))),
+        f = limit / max(img.size)
+        img = img.resize((max(1, round(img.width * f)), max(1, round(img.height * f))),
                          Image.LANCZOS)
+    elif k > 1 and max(img.size) < limit:       # enlarged as the result is, as far as the screen needs
+        img = upscale(img, min(k, limit / max(img.size)))
     if cfg.get("resize_mode") == "exact" and not cfg.get("resize_keep_aspect", True):
-        k = min(img.width / out_w, img.height / out_h)
-        img = img.resize((max(1, round(out_w * k)), max(1, round(out_h * k))), Image.LANCZOS)
+        f = min(img.width / out_w, img.height / out_h)
+        img = img.resize((max(1, round(out_w * f)), max(1, round(out_h * f))), Image.LANCZOS)
     px_scale = img.width / out_w if out_w else 1.0
     place = match_place(hits, full_w, full_h, cfg, scale=px_scale)
     img = apply_stamp(img, cfg, px_scale, taken=date_taken(path, info.exif), place=place)
@@ -648,14 +755,16 @@ def apply_file_dates(dst, cfg: dict, source_times=None) -> None:
             pass
 
 
-def process_file(src, dst, cfg: dict) -> dict:
+def process_file(src, dst, cfg: dict, on_step=None, cancelled=None) -> dict:
     """Read ``src``, apply every enabled step, write ``dst`` (may equal ``src``).
-    Returns {"erase_wanted": bool, "erased": number of areas erased}."""
+    Returns {"erase_wanted": bool, "erased": number of areas erased}.
+    ``on_step(done, total)``, ``cancelled()``: for the AI step, which is slow."""
     cfg = with_defaults(cfg)
     times = _file_times(src)
     img, info = open_image(src)
     hits = erase_hits(src, cfg, img)
-    img = process_image(img, cfg, taken=date_taken(src, info.exif), hits=hits)
+    img = process_image(img, cfg, taken=date_taken(src, info.exif), hits=hits,
+                        area=(cfg.get("ai_areas") or {}).get(str(src)), on_step=on_step, cancelled=cancelled)
     save_image(img, dst, info, cfg)
     apply_file_dates(dst, cfg, source_times=times)
     return {"erase_wanted": bool(cfg.get("erase")), "erased": len(hits)}

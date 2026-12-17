@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPixmap
 from PyQt5.QtWidgets import (
     QButtonGroup, QColorDialog, QFileDialog, QGridLayout, QHBoxLayout,
@@ -22,7 +22,7 @@ from qfluentwidgets import (
     RadioButton, Slider, SpinBox, StrongBodyLabel, ToggleButton, isDarkTheme,
 )
 
-from app.core import stamp_eraser
+from app.core import ai_upscale, stamp_eraser
 from app.core.batch_processor import BatchWorker, EraseCheckWorker, plan_outputs
 from app.core.imaging import (
     DATE_FORMATS, FONTS, POSITIONS, final_size, with_defaults,
@@ -33,6 +33,34 @@ from app.ui.widgets import (
     PreviewView, ThumbGrid, make_card, settings_column, themed_datetime_edit,
     to_py_datetime,
 )
+
+AI_CHOICES = [("Real-ESRGAN small (fast, comes with the program)", "small"),
+              ("Real-ESRGAN large (best, slow, downloaded once)", "large")]
+
+
+class ModelDownload(QThread):
+    """Fetches an AI model once, off the UI thread (see ai_upscale.download)."""
+
+    progress = pyqtSignal(int, int)     # bytes done, bytes in all
+    done = pyqtSignal(str)              # "" when it worked, else what went wrong
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            ai_upscale.download(self.name, self.progress.emit, lambda: self._cancel)
+            self.done.emit("")
+        except ai_upscale.Cancelled:
+            self.done.emit("cancelled")
+        except Exception as e:
+            self.done.emit(str(e) or type(e).__name__)
+
 
 COLOR_PRESETS = {
     "White":      (255, 255, 255),
@@ -76,10 +104,13 @@ class PhotosTab(QWidget):
         self._erase_rects: dict[str, list] = {}
         self._erase_shared: list = []
         self._check_worker: EraseCheckWorker | None = None
+        self._ai_areas: dict[str, tuple] = {}       # photo -> (l, t, r, b): the AI works only there
+        self._download: ModelDownload | None = None
 
         self._renderer = PreviewRenderer(self)
         self._renderer.rendered.connect(self._on_preview_rendered)
         self._renderer.failed.connect(self._on_preview_failed)
+        self._renderer.ai_step.connect(self._on_ai_step)
         self._renderer.start()
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -111,6 +142,7 @@ class PhotosTab(QWidget):
 
         scroll, col = settings_column()
         self._build_resize_card(col)
+        self._build_upscale_card(col)
         self._build_erase_card(col)
         self._build_watermark_card(col)
         self._build_metadata_card(col)
@@ -229,6 +261,7 @@ class PhotosTab(QWidget):
         self.resize_stack.addWidget(page)
         lay.addWidget(self.resize_stack)
 
+
         crop_row = QHBoxLayout()
         crop_row.addWidget(BodyLabel("Crop:"))
         self.combo_crop = ComboBox()
@@ -250,6 +283,178 @@ class PhotosTab(QWidget):
             w.valueChanged.connect(self._schedule_preview)
         self.cb_keep_aspect.toggled.connect(self._schedule_preview)
         parent.addWidget(card)
+
+    def _build_upscale_card(self, parent):
+        """Making photos larger: not at all, plainly, or with an AI model. Closed until chosen."""
+        card, lay = make_card("Upscale")
+        group = QButtonGroup(self)
+        self.rb_up_none, self.rb_up_plain, self.rb_up_ai = RadioButton("None"), RadioButton("Plain"), RadioButton("AI")
+        self.rb_up_none.setChecked(True)
+        self.rb_up_plain.setToolTip("Smooth enlargement with mild sharpening: instant, adds no detail")
+        self.rb_up_ai.setToolTip("Real-ESRGAN draws in detail while enlarging: sharp edges, clean texture.\n"
+                                 "Everything runs on this computer.")
+        row = QHBoxLayout()
+        for rb in (self.rb_up_none, self.rb_up_plain, self.rb_up_ai):
+            group.addButton(rb)
+            rb.toggled.connect(self._sync_ai)
+            row.addWidget(rb)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self.up_box = QWidget()
+        up = QVBoxLayout(self.up_box)
+        up.setContentsMargins(0, 0, 0, 0)
+        up.setSpacing(6)
+        times = QHBoxLayout()
+        times.addWidget(BodyLabel("Times:"))
+        self.combo_upscale = ComboBox()
+        for label, k in (("2×", 2), ("3×", 3), ("4×", 4)):
+            self.combo_upscale.addItem(label, userData=k)
+        self.combo_upscale.setToolTip("How many times larger the photo becomes, before crop, resize and stamp")
+        self.combo_upscale.currentIndexChanged.connect(self._schedule_preview)
+        times.addWidget(self.combo_upscale)
+        times.addStretch()
+        up.addLayout(times)
+        lay.addWidget(self.up_box)
+        self._build_ai_rows(up)
+        self.up_box.hide()
+        parent.addWidget(card)
+
+    def _upscale_times(self) -> int:
+        if not hasattr(self, "rb_up_none") or self.rb_up_none.isChecked():
+            return 1
+        return int(self.combo_upscale.currentData() or 2)
+
+    def _build_ai_rows(self, lay):
+        """Enlarging with an AI model: which one, getting the large one, and where it works."""
+        self.ai_box = QWidget()
+        box = QVBoxLayout(self.ai_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(6)
+        row = QHBoxLayout()
+        row.addWidget(BodyLabel("Model:"))
+        self.combo_ai = ComboBox()
+        for label, name in AI_CHOICES:
+            self.combo_ai.addItem(label, userData=name)
+        self.combo_ai.setToolTip(
+            "Real-ESRGAN draws in detail while enlarging: sharp edges, clean texture.\n"
+            "Small comes with the program; large is better and slower, and is downloaded once.\n"
+            "Everything runs on this computer.")
+        self.combo_ai.currentIndexChanged.connect(self._sync_ai)
+        row.addWidget(self.combo_ai, 1)
+        box.addLayout(row)
+        self.download_row = QWidget()
+        down = QHBoxLayout(self.download_row)
+        down.setContentsMargins(0, 0, 0, 0)
+        size_mb = round(ai_upscale.MODELS["large"]["size"] / 1024 / 1024)
+        self.btn_ai_download = PushButton(FluentIcon.DOWNLOAD, f"Download the large model ({size_mb} MB)")
+        self.btn_ai_download.setToolTip("Downloaded once from Hugging Face and checked; after that it works "
+                                        "without the internet. Nothing else is sent or fetched.")
+        self.btn_ai_download.clicked.connect(self._download_model)
+        self.bar_ai_download = ProgressBar()
+        self.bar_ai_download.hide()
+        down.addWidget(self.btn_ai_download)
+        down.addWidget(self.bar_ai_download, 1)
+        box.addWidget(self.download_row)
+
+        area = QHBoxLayout()
+        self.btn_ai_area = ToggleButton(FluentIcon.EDIT, "AI area")
+        self.btn_ai_area.setToolTip("Drag a rectangle on this photo: only there the AI draws, the rest is "
+                                    "enlarged plainly. Faster, and the rest stays as it was.")
+        self.btn_ai_area.toggled.connect(self._on_ai_area_toggled)
+        self.btn_ai_whole = PushButton(FluentIcon.FIT_PAGE if hasattr(FluentIcon, "FIT_PAGE") else FluentIcon.ZOOM,
+                                       "Whole photo")
+        self.btn_ai_whole.setToolTip("Let the AI work on all of this photo again")
+        self.btn_ai_whole.clicked.connect(self._ai_whole_photo)
+        area.addWidget(self.btn_ai_area)
+        area.addWidget(self.btn_ai_whole)
+        area.addStretch()
+        box.addLayout(area)
+        self.lbl_ai = CaptionLabel("")
+        self.lbl_ai.setWordWrap(True)
+        box.addWidget(self.lbl_ai)
+        warn = CaptionLabel("The AI invents detail that was not in the photo, and may smooth real detail "
+                            "away. Check the result before using it as evidence.")
+        warn.setWordWrap(True)
+        box.addWidget(warn)
+        lay.addWidget(self.ai_box)
+        self.ai_box.hide()
+
+    def _ai_choice(self):
+        if not hasattr(self, "rb_up_ai") or not self.rb_up_ai.isChecked():
+            return None
+        return self.combo_ai.currentData()
+
+    def _sync_ai(self, *_):
+        name = self._ai_choice()
+        self.up_box.setVisible(not self.rb_up_none.isChecked())
+        self.ai_box.setVisible(name is not None)
+        missing = name is not None and not ai_upscale.available(name)
+        self.download_row.setVisible(missing or (self._download is not None))
+        self.btn_ai_area.setEnabled(not missing)
+        self.btn_ai_whole.setEnabled(not missing)
+        if not name and self.btn_ai_area.isChecked():
+            self.btn_ai_area.setChecked(False)
+        self._show_ai_area()
+        self._schedule_preview()
+
+    def _show_ai_area(self):
+        path = self._preview_path
+        if not hasattr(self, "lbl_ai"):
+            return
+        if self._ai_choice() and not ai_upscale.available(self._ai_choice()):
+            self.lbl_ai.setText("The large model is not on this computer yet: download it first.")
+        elif path in self._ai_areas:
+            l, t, r, b = self._ai_areas[path]
+            self.lbl_ai.setText(f"On this photo the AI works on an area of {r - l}×{b - t} px.")
+        else:
+            self.lbl_ai.setText("On this photo the AI works on the whole photo.")
+
+    def _download_model(self):
+        if self._download is not None:
+            self._download.cancel()
+            return
+        self._download = ModelDownload("large", self)
+        self._download.progress.connect(self._on_download_progress)
+        self._download.done.connect(self._on_download_done)
+        self.btn_ai_download.setText("Cancel download")
+        self.bar_ai_download.setValue(0)
+        self.bar_ai_download.show()
+        self._download.start()
+
+    def _on_download_progress(self, done, total):
+        self.bar_ai_download.setValue(int(done / max(1, total) * 100))
+
+    def _on_download_done(self, error):
+        self._download = None
+        self.bar_ai_download.hide()
+        size_mb = round(ai_upscale.MODELS["large"]["size"] / 1024 / 1024)
+        self.btn_ai_download.setText(f"Download the large model ({size_mb} MB)")
+        if error and error != "cancelled":
+            QMessageBox.warning(self, "Not downloaded", f"The model could not be downloaded: {error}")
+        elif not error:
+            InfoBar.success("Downloaded", "The large AI model is ready; it works without the internet now.",
+                            duration=4000, position=InfoBarPosition.BOTTOM, parent=self.window())
+        self._sync_ai()
+
+    def _on_ai_area_toggled(self, on):
+        if on:
+            for other in (self.btn_select_area, self.btn_loupe, self.btn_original):
+                if other.isChecked():
+                    other.blockSignals(True)
+                    other.setChecked(False)
+                    other.blockSignals(False)
+        self.preview.set_select_mode(on or self.btn_select_area.isChecked())
+        self._schedule_preview()
+
+    def _ai_whole_photo(self):
+        if self._preview_path is not None and self._ai_areas.pop(self._preview_path, None) is not None:
+            self._show_ai_area()
+            self._schedule_preview()
+
+    def _on_ai_step(self, token, done, total):
+        if token == self._preview_token and self._preview_path is not None:
+            self.lbl_preview_info.setText(f"{Path(self._preview_path).name} · AI is drawing... {done}/{total}")
 
     def _resize_mode(self) -> str:
         return self.combo_resize.currentData() or "none"
@@ -358,7 +563,7 @@ class PhotosTab(QWidget):
 
     def _on_select_toggled(self, on):
         if on:
-            for other in (self.btn_loupe, self.btn_original):
+            for other in (self.btn_loupe, self.btn_original, self.btn_ai_area):
                 if other.isChecked():
                     other.blockSignals(True)
                     other.setChecked(False)
@@ -368,7 +573,7 @@ class PhotosTab(QWidget):
 
     def _on_loupe_toggled(self, on):
         if on:
-            for other in (self.btn_select_area, self.btn_original):
+            for other in (self.btn_select_area, self.btn_original, self.btn_ai_area):
                 if other.isChecked():
                     other.blockSignals(True)
                     other.setChecked(False)
@@ -397,12 +602,20 @@ class PhotosTab(QWidget):
         elif area["kind"] == "shared":
             if 0 <= area["index"] < len(self._erase_shared):
                 self._erase_shared.pop(area["index"])
+        elif area["kind"] == "ai":
+            self._ai_areas.pop(path, None)
+            self._show_ai_area()
         self._schedule_preview()
 
     def _on_rect_drawn(self, l, t, r, b):
         path = self._preview_path
         size = self._preview_meta.get("src_size")
         if path is None or not size:
+            return
+        if self.btn_ai_area.isChecked():
+            self._ai_areas[path] = (l, t, r, b)
+            self._show_ai_area()
+            self.btn_ai_area.setChecked(False)      # one area per press; also refreshes
             return
         ref = stamp_eraser.rect_ref((l, t, r, b), *size)
         if self.cb_erase_shared.isChecked():
@@ -854,6 +1067,10 @@ class PhotosTab(QWidget):
             else to_py_datetime(self.dt_modified.dateTime())
         cfg = {
             "crop_ratio": self._crop_ratio(),
+            "upscale": self._upscale_times(),
+            # a model not yet downloaded is not asked for: Process says so before it starts
+            "ai_model": self._ai_choice() if self._ai_choice() and ai_upscale.available(self._ai_choice()) else None,
+            "ai_areas": {path: tuple(box) for path, box in self._ai_areas.items()},
             "resize_mode": self._resize_mode(),
             "resize_long_side": self.spin_long_side.value(),
             "resize_percent": self.spin_resize_pct.value(),
@@ -901,7 +1118,7 @@ class PhotosTab(QWidget):
             self._preview_timer.start()
 
     def _preview_mode(self) -> str:
-        if self.btn_select_area.isChecked() or self.btn_original.isChecked():
+        if self.btn_select_area.isChecked() or self.btn_original.isChecked() or self.btn_ai_area.isChecked():
             return "original"       # areas are marked on the untouched, uncropped photo
         if self.btn_loupe.isChecked():
             return "loupe"
@@ -919,6 +1136,7 @@ class PhotosTab(QWidget):
             return
         self._preview_path = path
         self._preview_token += 1
+        self._show_ai_area()
         ratio = self.preview.devicePixelRatioF()
         side = int(max(self.preview.width(), self.preview.height(), 400) * ratio)
         if self.cb_erase.isChecked():
@@ -932,8 +1150,11 @@ class PhotosTab(QWidget):
         self._preview_meta = meta
         mode = meta.get("mode", "result")
         loupe = mode == "loupe" and meta.get("view_box") is None
+        areas = list(meta.get("areas", ()))
+        if self._preview_path in self._ai_areas and self._ai_choice() and mode in ("original", "result"):
+            areas.append({"box": self._ai_areas[self._preview_path], "kind": "ai", "index": 0})
         self.preview.set_pixmap(QPixmap.fromImage(image), view_box=meta.get("view_box"),
-                                areas=meta.get("areas", ()), upscale=3.0 if loupe else 1.0)
+                                areas=areas, upscale=3.0 if loupe else 1.0)
         name = Path(self._preview_path).name
         src_w, src_h = meta.get("src_size", (0, 0))
         final_w, final_h = final_size(src_w, src_h, self.build_config())
@@ -941,6 +1162,10 @@ class PhotosTab(QWidget):
             self.lbl_preview_info.setText(f"{name} · {src_w}×{src_h}")
         else:
             self.lbl_preview_info.setText(f"{name} · {src_w}×{src_h} → {final_w}×{final_h}")
+        if meta.get("ai_pending"):
+            self.lbl_preview_info.setText(self.lbl_preview_info.text() + " · AI is drawing...")
+        elif meta.get("ai"):
+            self.lbl_preview_info.setText(self.lbl_preview_info.text() + " · drawn by the AI")
         self._update_erase_status()
 
     def _update_erase_status(self):
@@ -997,6 +1222,10 @@ class PhotosTab(QWidget):
                 return
         if cfg["watermark_mode"] == "image" and not Path(cfg["wm_image_path"]).is_file():
             QMessageBox.warning(self, "Cannot start", "Pick a watermark image file.")
+            return
+        if self._ai_choice() and not cfg["ai_model"]:
+            QMessageBox.warning(self, "Cannot start", "The large AI model is not downloaded yet. "
+                                "Download it in the Resize card, or choose the small one.")
             return
         if overwrite and QMessageBox.question(
                 self, "Overwrite originals?",

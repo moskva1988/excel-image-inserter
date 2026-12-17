@@ -39,6 +39,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --onefile --windowed --name "ImageManager" --icon icon.ico
           --collect-all qfluentwidgets --collect-all rdocx --collect-data docx
+          --add-data "app/models:app/models"
           --hidden-import=cv2 --hidden-import=segno --hidden-import=piexif
           --hidden-import=win32file --hidden-import=win32con --hidden-import=pywintypes
           --hidden-import=pythoncom --hidden-import=win32com.client
@@ -96,6 +97,7 @@ jobs:
             --name "Image Manager" \
             --icon icon.icns \
             --collect-all qfluentwidgets --collect-all rdocx --collect-data docx \
+            --add-data "app/models:app/models" \
             --hidden-import=cv2 --hidden-import=segno --hidden-import=piexif \
             main.py
       - name: Zip .app

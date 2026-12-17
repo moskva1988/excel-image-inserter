@@ -225,11 +225,12 @@ class PreviewView(QWidget):
         p.drawPixmap(self._img_rect, self._pixmap, QRectF(self._pixmap.rect()))
 
         accent = themeColor()
-        for i, (_area, frame) in enumerate(self._frames()):
+        for i, (area, frame) in enumerate(self._frames()):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(0, 0, 0, 170), 3))            # dark edge under the dashes,
             p.drawRect(frame)                                  # so they show on any photo
-            pen = QPen(QColor("#ffffff"), 1.6, Qt.DashLine)
+            # the area the AI works on, in the accent colour: not one to erase
+            pen = QPen(accent if area.get("kind") == "ai" else QColor("#ffffff"), 1.6, Qt.DashLine)
             pen.setDashPattern([4, 3])
             p.setPen(pen)
             p.drawRect(frame)

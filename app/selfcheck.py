@@ -4,7 +4,7 @@ A packaged program can lose a module or a data file that is only reached when
 a person presses a certain button. This check reaches for each of them at
 once, without showing a window: the photo retouching, an Excel file with a
 picture, a Word file drawn as a page, the QR code of the support window, and
-the main window itself. It prints one line per step and returns 0 when every
+the main window itself, and the AI model that comes with it. It prints one line per step and returns 0 when every
 step passed.
 """
 
@@ -95,6 +95,15 @@ def _word_file(photo: str):
     assert drawn.page_png(0, 40)[:4] == b"\x89PNG"
 
 
+def _ai_upscale():
+    """The small AI model is packed in, and the OpenCV packed with it runs it."""
+    from PIL import Image
+    from app.core import ai_upscale
+    assert ai_upscale.available("small"), "the small AI model is missing from the program"
+    big = ai_upscale.enlarge4(Image.linear_gradient("L").resize((40, 30)).convert("RGB"), "small")
+    assert big.size == (160, 120)
+
+
 def _support_code():
     from app.core.models import SUPPORT_KEY
     from app.core.support_offer import qr_matrix, support_url
@@ -132,6 +141,7 @@ def run(report=print) -> int:
             ("date erased on a large photo", lambda: _date_on_a_large_photo(folder)),
             ("Excel file with a picture", lambda: _excel_file(folder, photo)),
             ("Word file drawn as a page", lambda: _word_file(photo)),
+            ("AI upscale model", _ai_upscale),
             ("support QR code", _support_code),
             ("main window", _main_window),
         ]
