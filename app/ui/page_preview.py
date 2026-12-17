@@ -1376,7 +1376,7 @@ class PagePreview(QAbstractScrollArea):
         doc_font = QFont(self.font())
         doc_font.setFamilies(["Calibri", "Carlito", "Arial", "Helvetica Neue"])
         for line in plan.texts:
-            if self._images[self._plan_page + line.page] is not None:
+            if not self._bare(self._plan_page + line.page):
                 continue
             doc_font.setBold(True)
             doc_font.setPixelSize(max(6, int((16 if line.kind == "title" else 13) * k)))
@@ -1385,7 +1385,7 @@ class PagePreview(QAbstractScrollArea):
             p.drawText(self._on_page(self._plan_page + line.page, line.rect),
                        Qt.AlignLeft | Qt.AlignVCenter, line.text)
         for box in plan.photos:
-            if self._images[self._plan_page + box.page] is not None:
+            if not self._bare(self._plan_page + box.page):
                 continue
             self._draw_photo(p, self._on_page(self._plan_page + box.page, box.rect), box.path, box.crop)
             if box.caption_rect is not None and box.caption:
@@ -1409,6 +1409,18 @@ class PagePreview(QAbstractScrollArea):
 
     def paintEvent(self, _event):
         p = QPainter(self.viewport())
+        try:
+            self._paint(p)
+        finally:
+            p.end()                                     # also when drawing fails or stops early: a painter
+                                                        # left open aborts the program on macOS
+
+    def _bare(self, page: int) -> bool:
+        """Whether this page is there but has no drawn picture yet. A plan with only a
+        title (no photos) has a page the document does not: nothing to sketch on it."""
+        return 0 <= page < len(self._images) and self._images[page] is None
+
+    def _paint(self, p):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         view = QRectF(self.viewport().rect())
@@ -1444,6 +1456,8 @@ class PagePreview(QAbstractScrollArea):
             self._sketch_plan(p, k)
             for box in self._plan.photos:               # numbers, and what can be grabbed
                 page = self._plan_page + box.page
+                if not 0 <= page < len(self._sizes):
+                    continue
                 rect = self._on_page(page, box.rect)
                 self._photo_rects.append((box, self._on_page(page, box.cell)))
                 if not rect.intersects(view):
@@ -1578,4 +1592,3 @@ class PagePreview(QAbstractScrollArea):
 
         if self._busy:                                  # the true page is on its way
             self._tag(p, badge_font, "Updating the page...", view.right() - 80, view.top() + 8, accent)
-        p.end()
