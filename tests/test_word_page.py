@@ -301,7 +301,10 @@ def test_the_bar_of_a_block_over_two_pages_stands_by_the_selected_photo(page, ph
     w, h = view._sizes[on_next[0]]
     sheet = view._on_page(on_next[0], (0, 0, w, h))
     photo = view._on_page(on_next[0], on_next[1])
-    assert sheet.left() - 1 <= view.bar.x() <= sheet.right()           # it starts on that page,
-    assert abs(view.bar.x() - photo.left()) <= 1 or view.bar.geometry().right() >= view.viewport().width() - 5
+    # It starts on that page, at the photo — unless the bar is too wide for that
+    # (fonts differ between systems): then it is pushed left to stay in view.
+    pushed = view.bar.geometry().right() >= view.viewport().width() - 5
+    assert sheet.left() - 1 <= view.bar.x() <= sheet.right() or pushed
+    assert abs(view.bar.x() - photo.left()) <= 1 or pushed
     bar = view.bar.geometry()                                           # and just above or under it
     assert photo.top() - bar.height() - 50 <= bar.top() <= photo.bottom() + 12
